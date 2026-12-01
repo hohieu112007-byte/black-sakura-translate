@@ -223,17 +223,23 @@ class FontPatcher:
                             modified.append(str(legacy_file))
                             shutil.copy2(primary_font, legacy_file)
 
-                    css_file = ff / "gamefont.css"
-                    if css_file.exists():
-                        if backup_cb:
-                            backup_cb([str(css_file)], [])
-                        modified.append(str(css_file))
-                        old_css = css_file.read_text(encoding="utf-8", errors="ignore")
-                        if primary_font.name not in old_css:
-                            patch_css = (
-                                f"@font-face {{\n  font-family: GameFont;\n  src: url('{primary_font.name}');\n}}\n"
-                            )
-                            css_file.write_text(patch_css, encoding="utf-8")
+                    css_candidates = [ff / "gamefont.css", root / "css" / "gamefont.css"]
+                    for css_file in css_candidates:
+                        if css_file.exists():
+                            if backup_cb:
+                                backup_cb([str(css_file)], [])
+                            modified.append(str(css_file))
+                            old_css = css_file.read_text(encoding="utf-8", errors="ignore")
+                            if primary_font.name not in old_css:
+                                rel_url = (
+                                    f"../fonts/{primary_font.name}"
+                                    if css_file.parent.name.lower() == "css"
+                                    else primary_font.name
+                                )
+                                patch_css = (
+                                    f"@font-face {{\n  font-family: GameFont;\n  src: url('{rel_url}');\n}}\n"
+                                )
+                                css_file.write_text(patch_css, encoding="utf-8")
                     break
 
         # Ren'Py: copy into game/tl/<slot>/ or game/fonts/

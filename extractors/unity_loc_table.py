@@ -148,11 +148,17 @@ KNOWN_LANG_CODES = frozenset(
 
 _CSV_NON_LANG_HEADERS = frozenset(
     {
-        "key", "id", "string_id", "comment", "notes", "note", "context",
+        "key", "keys", "id", "string_id", "msgid", "msgctxt", "source", "original",
+        "reference", "context_note", "comment", "notes", "note", "context",
         "description", "category", "speaker", "character", "type", "desc",
         "group", "tag", "tags", "section", "file", "index", "no", "num",
         "version", "status", "max_length", "limit",
     }
+)
+
+_XML_TEXT_ATTRS = (
+    "text", "value", "val", "content", "caption", "label",
+    "desc", "description", "title", "message", "msg", "str", "string",
 )
 
 
@@ -1109,11 +1115,19 @@ def _scan_text_asset(obj: Any, asset_file: Path, slots: Dict[str, Dict[str, Any]
                 _add_ta_slot(inferred, name or inferred, "Unity TextAsset (JSON)", "json_single", len(strings))
                 return
 
-    # 3. Single-language XML
+    # 3. Single-language XML (element text AND attribute text)
     if stripped.startswith("<"):
         try:
             root_xml = ET.fromstring(text)
-            vals = [el.text for el in root_xml.iter() if el.text and is_translatable_string(el.text)]
+            vals: List[str] = []
+            for el in root_xml.iter():
+                if el.text and is_translatable_string(el.text):
+                    vals.append(el.text)
+                else:
+                    for attr_name in _XML_TEXT_ATTRS:
+                        attr_val = el.attrib.get(attr_name)
+                        if attr_val and is_translatable_string(attr_val):
+                            vals.append(attr_val)
             if (is_known_lang_code(name_code) and len(vals) >= 3) or (has_hint and len(vals) >= 5):
                 code = name_code if is_known_lang_code(name_code) else _infer_lang_from_sample_texts(vals)
                 _add_ta_slot(code, name or code, "Unity TextAsset (XML)", "xml_single", len(vals))
@@ -1217,20 +1231,42 @@ def _extract_from_text_asset(
     elif fmt_kind == "xml_single":
         root_xml = ET.fromstring(text)
         for idx, elem in enumerate(root_xml.iter()):
+            base_k = elem.attrib.get("name") or elem.attrib.get("id") or f"{elem.tag}_{idx}"
             if elem.text and is_translatable_string(elem.text):
-                k = elem.attrib.get("name") or elem.attrib.get("id") or f"{elem.tag}_{idx}"
                 entries.append(
                     LocEntry(
                         entry_id=f"unity_ta::{fpath.name}::{ta_meta['path_id']}::{idx}",
-                        key=k,
+                        key=base_k,
                         text=elem.text,
                         file_path=str(fpath),
                         lang=slot_code,
                         fmt="unity_textasset_xml",
-                        category=classify_entry_category(k, elem.text),
+                        category=classify_entry_category(base_k, elem.text),
                         location_meta={"path_id": ta_meta["path_id"], "xml_idx": idx, "table_name": ta_name},
                     )
                 )
+            else:
+                for attr_name in _XML_TEXT_ATTRS:
+                    attr_val = elem.attrib.get(attr_name)
+                    if attr_val and is_translatable_string(attr_val):
+                        attr_key = f"{base_k}@{attr_name}"
+                        entries.append(
+                            LocEntry(
+                                entry_id=f"unity_ta::{fpath.name}::{ta_meta['path_id']}::{idx}@{attr_name}",
+                                key=attr_key,
+                                text=attr_val,
+                                file_path=str(fpath),
+                                lang=slot_code,
+                                fmt="unity_textasset_xml",
+                                category=classify_entry_category(attr_key, attr_val),
+                                location_meta={
+                                    "path_id": ta_meta["path_id"],
+                                    "xml_idx": idx,
+                                    "xml_attr": attr_name,
+                                    "table_name": ta_name,
+                                },
+                            )
+                        )
     elif fmt_kind == "po_single":
         po = polib.pofile(text)
         for idx, e in enumerate(po):
@@ -1334,11 +1370,21 @@ def _patch_text_asset_script(
     elif fmt_kind == "xml_single":
         tree_xml = ET.ElementTree(ET.fromstring(text))
         for idx, elem in enumerate(tree_xml.getroot().iter()):
-            k = elem.attrib.get("name") or elem.attrib.get("id") or f"{elem.tag}_{idx}"
-            tr = by_key.get(k) or (elem.text and by_src_text.get(elem.text))
-            if tr:
-                elem.text = tr
-                updated += 1
+            base_k = elem.attrib.get("name") or elem.attrib.get("id") or f"{elem.tag}_{idx}"
+            if elem.text and is_translatable_string(elem.text):
+                tr = by_key.get(base_k) or by_src_text.get(elem.text)
+                if tr:
+                    elem.text = tr
+                    updated += 1
+            else:
+                for attr_name in _XML_TEXT_ATTRS:
+                    attr_val = elem.attrib.get(attr_name)
+                    if attr_val and is_translatable_string(attr_val):
+                        attr_key = f"{base_k}@{attr_name}"
+                        tr = by_key.get(attr_key) or by_src_text.get(attr_val)
+                        if tr:
+                            elem.attrib[attr_name] = tr
+                            updated += 1
         new_text = ET.tostring(tree_xml.getroot(), encoding="unicode")
 
     elif fmt_kind == "po_single":
@@ -2654,6 +2700,7 @@ def apply_unity_translations(
     backup_cb=None,
     target_lang: str = "vi",
     source_slot_code: str = "",
+    inject_mode: str = "direct_override",
 ) -> Dict[str, Any]:
     """Write translated strings into inject_slot_info (StringTable / I2 / TextAsset / IL2CPP binary) & sync catalog."""
     root = Path(game_dir)
@@ -2664,8 +2711,13 @@ def apply_unity_translations(
     target_slot_code = inject_slot_info["slot_id"]
     target_lang_idx = inject_slot_info.get("lang_index")
     norm_slot_for_label = normalize_lang_token(target_slot_code)
+    is_direct_same_slot = (
+        (inject_mode or "direct_override").lower() == "direct_override"
+        and (not source_slot_code or normalize_lang_token(source_slot_code) == norm_slot_for_label)
+    )
     is_piggyback = bool(
-        norm_slot_for_label != normalize_lang_token(target_lang or "")
+        not is_direct_same_slot
+        and norm_slot_for_label != normalize_lang_token(target_lang or "")
         and (target_lang or "").lower() in _TARGET_DISPLAY_NAMES
     )
     display_label = _TARGET_DISPLAY_NAMES.get((target_lang or "").lower(), "")

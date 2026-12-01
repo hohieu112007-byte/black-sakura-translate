@@ -20,6 +20,7 @@ const state = {
   aiMode: "AUTO_HYBRID",
   sourceLang: "en",
   targetLang: "vi",
+  injectMode: "direct_override",
   injectSlot: "",
   rankedSlots: [],
   estimates: {},
@@ -38,7 +39,7 @@ const state = {
   skills: { languages: [], styles: [] },
   skillCatalogLayer: "styles",
   editingSkill: null,
-  appVersion: "1.0.3",
+  appVersion: "1.0.4",
   autoCheckUpdates: true,
   appUpdateInfo: null,
   lastJobError: null,
@@ -1104,6 +1105,7 @@ async function renderSelectedGamePage() {
       : (state.uiLang === "en" ? "🔒 AES Key Needed" : "🔒 Cần AES Key");
   }
   $("unrealSigBanner")?.classList.toggle("hidden", !hasSig);
+  $("unrealPackVerifyBanner")?.classList.add("hidden");
   $("studioEngineMethod").textContent = `${g.engine} • ${g.method || "--"}`;
   $("selectLaunchMode").value = g.launch_mode || "direct_exe";
 
@@ -1182,8 +1184,10 @@ async function renderSelectedGamePage() {
     tgtSel.value = state.targetLang;
   }
 
+  state.injectMode = g.inject_mode === "secondary_slot" ? "secondary_slot" : "direct_override";
   state.rankedSlots = g.ranked_slots || [];
   state.injectSlot = g.inject_slot || state.rankedSlots[0]?.slot_id || state.sourceLang;
+  if (typeof syncInjectModeUI === "function") syncInjectModeUI();
   renderSlotGrids();
   renderGameContextCard(g);
 
@@ -1413,15 +1417,85 @@ function setSyncedPresetBadge(text) {
   if ($("settingsPresetBadge")) $("settingsPresetBadge").textContent = text;
 }
 
+function renderPackVerificationBanner(packVer) {
+  const banner = $("unrealPackVerifyBanner");
+  const txtEl = $("unrealPackVerifyText");
+  if (!banner || !txtEl) return;
+  if (!packVer || !packVer.ok || !packVer.filename) {
+    banner.classList.add("hidden");
+    return;
+  }
+  const mp = packVer.mount_point || "../../../";
+  const cults = Array.isArray(packVer.cloned_cultures) && packVer.cloned_cultures.length
+    ? packVer.cloned_cultures.join(", ")
+    : "--";
+  txtEl.textContent = `✅ Đã kiểm định ${packVer.filename} • Mount: ${mp} • Nhân bản: ${cults}`;
+  banner.classList.remove("hidden");
+}
+
+async function openUnrealPaksFolder() {
+  const g = selectedGame();
+  if (!g) return;
+  try {
+    await api(`/api/games/${encodeURIComponent(g.game_id)}/open-paks`, { method: "POST" });
+  } catch (err) {
+    showToast(`Không mở được thư mục Paks: ${err.message}`, "error");
+  }
+}
+
+function syncInjectModeUI() {
+  const mode = state.injectMode === "secondary_slot" ? "secondary_slot" : "direct_override";
+  state.injectMode = mode;
+  const isSecondary = mode === "secondary_slot";
+  document.querySelectorAll("#injectModeSegmentedQuick .seg-btn, #injectModeSegmentedSettings .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.injectMode === mode);
+  });
+  $("secondarySlotPickerQuickWrap")?.classList.toggle("hidden", !isSecondary);
+  $("secondarySlotPickerSettingsWrap")?.classList.toggle("hidden", !isSecondary);
+}
+
+async function setInjectMode(mode, persist = true) {
+  const norm = mode === "secondary_slot" ? "secondary_slot" : "direct_override";
+  state.injectMode = norm;
+  syncInjectModeUI();
+  const g = selectedGame();
+  if (g) g.inject_mode = norm;
+  await rerankSlots(persist);
+}
+
 function renderSlotGrids() {
+  syncInjectModeUI();
   const grids = [$("slotCardsGrid"), $("slotCardsGridQuick")].filter(Boolean);
   const list = state.rankedSlots || [];
   const activeItem = list.find((s) => s.slot_id === state.injectSlot) || list[0];
   const badgeEl = $("activeSlotBadge");
   const hintEl = $("activeSlotHint");
-  if (activeItem) {
+  const isSecondary = state.injectMode === "secondary_slot";
+  const isEn = state.uiLang === "en";
+
+  if (!isSecondary) {
+    if (activeItem) state.injectSlot = activeItem.slot_id;
+    $("activeSlotSummary").textContent = isEn
+      ? "🎯 Inject Mode: Direct Vietnamese on launch (Override default slot • 1-Click restore)"
+      : "🎯 Chế độ nạp: Vào game là Tiếng Việt ngay (Ghi đè slot mặc định • 1 chạm khôi phục bản gốc)";
+    if (badgeEl) {
+      badgeEl.className = "slot-badge rec hidden";
+      badgeEl.textContent = "★ MẶC ĐỊNH";
+    }
+    if (hintEl) {
+      hintEl.textContent = "";
+      hintEl.title = "";
+    }
+    if ($("slotGuideBox")) {
+      $("slotGuideBox").textContent = isEn
+        ? "💡 Direct override active: Vietnamese loads automatically on launch (Unreal clones en, en-US, en-GB, vi, vi-VN) with 1-Click original backup."
+        : "💡 Đang bật Ghi đè trực tiếp: Vào game hiện Tiếng Việt ngay (Unreal tự nhân bản en, en-US, en-GB, vi, vi-VN) và giữ Backup gốc 1 chạm khôi phục.";
+    }
+  } else if (activeItem) {
     state.injectSlot = activeItem.slot_id;
-    $("activeSlotSummary").textContent = `${activeItem.display_name || activeItem.slot_id} (${activeItem.slot_id})`;
+    $("activeSlotSummary").textContent = isEn
+      ? `🎯 Secondary Slot: ${activeItem.display_name || activeItem.slot_id} (${activeItem.slot_id})`
+      : `🎯 Slot phụ: ${activeItem.display_name || activeItem.slot_id} (${activeItem.slot_id})`;
     if (badgeEl) {
       badgeEl.classList.remove("hidden");
       badgeEl.className = `slot-badge ${activeItem.recommended ? "rec" : "norm"}`;
@@ -1432,11 +1506,13 @@ function renderSlotGrids() {
       hintEl.textContent = guideText ? `• ${guideText}` : "";
       hintEl.title = guideText;
     }
-    $("slotGuideBox").textContent = state.uiLang === "en"
-      ? `💡 In-game language guide: ${guideText}`
-      : `💡 Hướng dẫn bật trong game: ${guideText}`;
+    if ($("slotGuideBox")) {
+      $("slotGuideBox").textContent = isEn
+        ? `💡 In-game language guide: ${guideText}`
+        : `💡 Hướng dẫn bật trong game: ${guideText}`;
+    }
   } else {
-    $("activeSlotSummary").textContent = state.uiLang === "en" ? "No available slot" : "Chưa có slot khả dụng";
+    $("activeSlotSummary").textContent = isEn ? "No available slot" : "Chưa có slot khả dụng";
     if (badgeEl) badgeEl.classList.add("hidden");
     if (hintEl) {
       hintEl.textContent = "";
@@ -1445,7 +1521,6 @@ function renderSlotGrids() {
   }
 
   for (const grid of grids) {
-    const isQuickGrid = grid.id === "slotCardsGridQuick";
     grid.innerHTML = "";
     for (const s of list) {
       const card = document.createElement("div");
@@ -1461,15 +1536,15 @@ function renderSlotGrids() {
         state.injectSlot = s.slot_id;
         fireSakugaVfx(card, "tap");
         renderSlotGrids();
-        if (isQuickGrid) setSlotDrawerOpen(false);
         const g = selectedGame();
         if (g) {
           g.inject_slot = s.slot_id;
+          g.inject_mode = state.injectMode;
           flashConfigSaved();
           api(`/api/games/${g.game_id}/profile`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ inject_slot: s.slot_id }),
+            body: JSON.stringify({ inject_slot: s.slot_id, inject_mode: state.injectMode }),
           }).catch(() => {});
         }
       });
@@ -1522,6 +1597,7 @@ function persistGameBasicConfig(extraPatch = {}) {
   const payload = {
     source_lang: state.sourceLang,
     target_lang: state.targetLang,
+    inject_mode: state.injectMode,
     inject_slot: state.injectSlot,
     scope: state.scope,
     preset_level: state.preset,
@@ -1754,12 +1830,14 @@ async function importExternalTranslationFile(file) {
           source_lang: g.source_lang || null,
           target_lang: g.target_lang || null,
           auto_apply: true,
+          inject_mode: state.injectMode,
           inject_slot: state.injectSlot || null,
           patch_fonts: Boolean($("chkPatchFonts")?.checked ?? true),
           force_offline_override: Boolean($("chkOfflineOverride")?.checked),
         }),
       });
       await loadGames(g.game_id);
+      renderPackVerificationBanner(res.pack_verification || res.write_result?.pack_verification);
       const cnt = res.imported_strings || 0;
       const skipped = (res.skipped_placeholder_mismatch || 0) + (res.skipped_unmatched || 0);
       const warnSuffix = skipped > 0 ? ` (bỏ qua ${skipped} dòng lệch ID/tag)` : "";
@@ -1842,12 +1920,14 @@ async function applySavedTranslation(gameId, sourceLang, targetLang) {
       body: JSON.stringify({
         source_lang: sourceLang,
         target_lang: targetLang,
+        inject_mode: state.injectMode,
         inject_slot: state.injectSlot || null,
         patch_fonts: Boolean($("chkPatchFonts")?.checked),
         force_offline_override: Boolean($("chkOfflineOverride")?.checked),
       }),
     });
     await loadGames(gameId);
+    renderPackVerificationBanner(res.pack_verification || res.write_result?.pack_verification);
     const upd = res?.write_result?.updated || 0;
     showToast(`Đã cài lại ${upd} câu vào slot [${res?.game?.inject_slot || "--"}] ✓`);
   } catch (err) {
@@ -1910,8 +1990,16 @@ async function hotApplyCurrentTranslations() {
   if (!g) return;
   try {
     showToast("Đang ghi nóng các chỉnh sửa vào file game...");
-    const res = await api(`/api/games/${g.game_id}/hot-apply`, { method: "POST" });
+    const res = await api(`/api/games/${g.game_id}/hot-apply`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        inject_mode: state.injectMode,
+        inject_slot: state.injectSlot || null,
+      }),
+    });
     await loadGames(g.game_id);
+    renderPackVerificationBanner(res.pack_verification || res.write_result?.pack_verification);
     showToast(`Đã ghi nóng ${res?.write_result?.updated || 0} dòng vào game ✓`);
   } catch (err) {
     showToast(`Lỗi ghi nóng: ${err.message}`, "error");
@@ -1971,10 +2059,12 @@ async function importSakugaPackFile(file) {
           filename: file.name,
           content_b64: String(reader.result || ""),
           auto_apply: true,
+          inject_mode: state.injectMode,
           inject_slot: state.injectSlot || null,
         }),
       });
       await loadGames(g.game_id);
+      renderPackVerificationBanner(res.pack_verification || res.write_result?.pack_verification);
       showToast(`Đã nhập ${res.imported_strings || 0} câu & cài xong vào game ✓`);
     } catch (err) {
       showToast(`Lỗi nhập .sakugapack: ${err.message}`, "error");
@@ -2162,6 +2252,7 @@ async function runTranslationWithPreset(presetKey = null) {
         game_id: g.game_id,
         source_lang: state.sourceLang,
         target_lang: state.targetLang,
+        inject_mode: state.injectMode,
         inject_slot: state.injectSlot || state.sourceLang,
         scope: state.scope,
         ai_mode: state.aiMode,
@@ -2212,11 +2303,13 @@ async function rerankSlots(persist = false) {
     body: JSON.stringify({
       source_lang: state.sourceLang,
       target_lang: state.targetLang,
+      inject_mode: state.injectMode,
       current_inject_slot: state.injectSlot,
       persist: Boolean(persist),
     }),
   });
   state.rankedSlots = data.ranked_slots || [];
+  if (data.inject_mode) state.injectMode = data.inject_mode;
   if (data.inject_slot) {
     state.injectSlot = data.inject_slot;
   } else if (state.rankedSlots.length) {
@@ -2224,6 +2317,7 @@ async function rerankSlots(persist = false) {
   }
   g.source_lang = state.sourceLang;
   g.target_lang = state.targetLang;
+  g.inject_mode = state.injectMode;
   g.inject_slot = state.injectSlot;
   g.ranked_slots = state.rankedSlots;
   renderSlotGrids();
@@ -3103,7 +3197,12 @@ function setupSSE() {
         if (data.eta_seconds !== null && data.eta_seconds !== undefined) syncLocalEtaFromServer(data.eta_seconds);
         $("sakugaProgressBar")?.set?.(Math.min(0.99, vp / 100.0));
       }
-      if (event === "saved_translation_applied" || event === "game_restored") {
+      if (event === "saved_translation_applied") {
+        loadGames(g.game_id);
+        renderPackVerificationBanner(data.pack_verification || data.write_result?.pack_verification);
+      }
+      if (event === "game_restored") {
+        renderPackVerificationBanner(null);
         loadGames(g.game_id);
       }
       if (event === "paused") {
@@ -3120,6 +3219,7 @@ function setupSSE() {
         });
         $("phaseStatusLabel").textContent = "Fix lỗi xong ✓";
         $("sakugaProgressBar")?.set?.(1);
+        renderPackVerificationBanner(data.pack_verification);
       }
       if (event === "complete") {
         state.jobRunning = false;
@@ -3133,6 +3233,7 @@ function setupSSE() {
         $("sakugaProgressBar")?.set?.(1);
         $("btnStartTranslate")?.done?.(0);
         updateStartButtonState();
+        renderPackVerificationBanner(data.pack_verification || data.write_result?.pack_verification);
         showToast("Hoàn tất dịch & chèn vào game!");
         loadGames(g.game_id);
       }
@@ -3271,6 +3372,16 @@ function bindEvents() {
     const isCurrentlyHidden = $("inlineSlotCollapse").classList.contains("hidden");
     setSlotDrawerOpen(isCurrentlyHidden);
   });
+  document.querySelectorAll("#injectModeSegmentedQuick .seg-btn, #injectModeSegmentedSettings .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const m = btn.dataset.injectMode || "direct_override";
+      fireSakugaVfx(btn, "tap");
+      setInjectMode(m, true);
+    });
+  });
+  $("btnOpenUnrealPaks")?.addEventListener("click", openUnrealPaksFolder);
+  $("btnOpenPaksFromVerify")?.addEventListener("click", openUnrealPaksFolder);
+  $("btnClosePackVerifyBanner")?.addEventListener("click", () => $("unrealPackVerifyBanner")?.classList.add("hidden"));
 
   // Collapsible Game Context & Style Card events
   $("btnToggleContextDrawer").addEventListener("click", () => {

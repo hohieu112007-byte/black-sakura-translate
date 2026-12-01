@@ -557,6 +557,7 @@ async def ingest_game_input(raw_path: str | Path, covers_dir: Path = COVERS_DIR)
         "has_pak_signature": 1 if loc_report.get("has_pak_signature") else 0,
         "shipping_exe_path": loc_report.get("shipping_exe_path", ""),
         "error_code": loc_report.get("error_code"),
+        "unreal_loc_meta": loc_report.get("unreal_loc_meta"),
     }
 
 

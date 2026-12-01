@@ -2023,6 +2023,46 @@ html[data-theme="obsidian"] .live-active-model-banner.role-main { color: #60a5fa
   color: #f6cf83;
   font-size: 12px;
   line-height: 1.45;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pack-verify-banner {
+  margin: 10px 26px 0;
+  padding: 9px 13px;
+  border-radius: 10px;
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.11);
+  color: #6ee7b7;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+html[data-theme="mono-ink"] .pack-verify-banner {
+  color: #065f46;
+  background: rgba(16, 185, 129, 0.12);
+}
+.pack-verify-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.inject-mode-toggle {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--chip);
+  border: 1px solid var(--border);
+  margin-bottom: 8px;
 }
 
 

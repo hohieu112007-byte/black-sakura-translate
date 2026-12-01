@@ -31,7 +31,7 @@ _ALLOWED_GAME_COLUMNS = {
     "cover_path", "game_description", "compiled_style_card", "tone_preset",
     "style_skill_id", "lang_skill_override", "applied_skill_signature", "engine", "method",
     "anticheat_status", "anticheat_vendors", "anticheat_files", "detected_slots_json",
-    "source_lang", "target_lang", "inject_slot", "scope",
+    "source_lang", "target_lang", "inject_slot", "inject_mode", "unreal_loc_meta_json", "scope",
     "preset_level", "ai_mode", "translate_choices", "keep_proper_nouns", "patch_fonts",
     "aes_key", "is_aes_encrypted", "is_iostore", "has_pak_signature",
     "total_strings", "translated_strings", "progress_pct", "is_patched", "last_played_at", "updated_at",
@@ -76,6 +76,8 @@ class LibraryDB:
                     source_lang TEXT DEFAULT 'en',
                     target_lang TEXT DEFAULT 'vi',
                     inject_slot TEXT DEFAULT '',
+                    inject_mode TEXT DEFAULT 'direct_override',
+                    unreal_loc_meta_json TEXT DEFAULT NULL,
                     scope TEXT DEFAULT 'FULL_PATCH',
                     preset_level TEXT DEFAULT 'BALANCED',
                     ai_mode TEXT DEFAULT 'AUTO_HYBRID',
@@ -120,6 +122,8 @@ class LibraryDB:
                 ("is_aes_encrypted", "INTEGER DEFAULT 0"),
                 ("is_iostore", "INTEGER DEFAULT 0"),
                 ("has_pak_signature", "INTEGER DEFAULT 0"),
+                ("inject_mode", "TEXT DEFAULT 'direct_override'"),
+                ("unreal_loc_meta_json", "TEXT DEFAULT NULL"),
             ):
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE games ADD COLUMN {col_name} {col_def}")
@@ -147,7 +151,7 @@ class LibraryDB:
                     if k in (
                         "game_description", "compiled_style_card", "tone_preset",
                         "style_skill_id", "lang_skill_override", "aes_key",
-                        "source_lang", "target_lang", "inject_slot", "scope",
+                        "source_lang", "target_lang", "inject_slot", "inject_mode", "scope",
                         "preset_level", "ai_mode",
                     ) and str(existing[k] or "").strip():
                         continue
@@ -175,6 +179,8 @@ class LibraryDB:
                     "source_lang": record.get("source_lang", "en"),
                     "target_lang": record.get("target_lang", "vi"),
                     "inject_slot": record.get("inject_slot", ""),
+                    "inject_mode": record.get("inject_mode") or "direct_override",
+                    "unreal_loc_meta_json": record.get("unreal_loc_meta_json") or None,
                     "scope": record.get("scope", "FULL_PATCH"),
                     "preset_level": record.get("preset_level", "BALANCED"),
                     "ai_mode": record.get("ai_mode", "AUTO_HYBRID"),
@@ -218,6 +224,16 @@ class LibraryDB:
         d["anticheat_vendors"] = json.loads(d.get("anticheat_vendors") or "[]")
         d["anticheat_files"] = json.loads(d.get("anticheat_files") or "[]")
         d["detected_slots"] = json.loads(d.get("detected_slots_json") or "[]")
+        raw_mode = str(d.get("inject_mode") or "").strip()
+        d["inject_mode"] = raw_mode if raw_mode in ("direct_override", "secondary_slot") else "direct_override"
+        raw_ue_meta = d.get("unreal_loc_meta_json")
+        if isinstance(raw_ue_meta, str) and raw_ue_meta.strip():
+            try:
+                d["unreal_loc_meta"] = json.loads(raw_ue_meta)
+            except Exception:
+                d["unreal_loc_meta"] = None
+        else:
+            d["unreal_loc_meta"] = raw_ue_meta if isinstance(raw_ue_meta, dict) else None
         return d
 
     def get_game(self, game_id: str) -> Optional[Dict[str, Any]]:
@@ -238,7 +254,7 @@ class LibraryDB:
         for k, v in fields.items():
             if k not in _ALLOWED_GAME_COLUMNS:
                 raise ValueError(f"Unsupported game column: {k}")
-            if k in ("anticheat_vendors", "anticheat_files", "detected_slots_json") and not isinstance(v, str):
+            if k in ("anticheat_vendors", "anticheat_files", "detected_slots_json", "unreal_loc_meta_json") and v is not None and not isinstance(v, str):
                 serialized[k] = json.dumps(v, ensure_ascii=False)
             else:
                 serialized[k] = v

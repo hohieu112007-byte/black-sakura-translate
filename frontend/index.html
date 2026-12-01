@@ -177,6 +177,16 @@
         <!-- Amber Pak Signature Guard Banner (only when .sig files detected alongside base Unreal .pak) -->
         <div id="unrealSigBanner" class="sig-banner hidden">
           <span id="unrealSigText" data-i18n="unreal_sig_warning">⚠ Phát hiện file kiểm tra chữ ký (.sig): Bản Việt hóa vẫn trích xuất và đóng gói bình thường, nhưng nếu vào game chưa thấy hiện tiếng Việt, bạn cần cài thêm UE Sig Bypass (chỉ dùng cho game Offline).</span>
+          <button id="btnOpenUnrealPaks" type="button" class="btn btn-sm btn-outline" data-i18n="btn_open_paks">📂 Mở thư mục Paks</button>
+        </div>
+
+        <!-- Green Verified Unreal _P.pak Confirmation Strip -->
+        <div id="unrealPackVerifyBanner" class="pack-verify-banner hidden">
+          <span id="unrealPackVerifyText"></span>
+          <div class="pack-verify-actions">
+            <button id="btnOpenPaksFromVerify" type="button" class="btn btn-sm btn-outline" data-i18n="btn_open_paks">📂 Mở thư mục Paks</button>
+            <button id="btnClosePackVerifyBanner" type="button" class="btn-icon" title="Đóng">✕</button>
+          </div>
         </div>
 
         <!-- Steam Action Bar (PLAY + QUICK TRANSLATE + PACK STATUS + ACTIONS) -->
@@ -304,20 +314,25 @@
                 <div class="auto-slot-strip compact-slot-strip">
                   <div class="auto-slot-main">
                     <div class="auto-slot-val-row">
-                      <span class="auto-slot-lbl" data-i18n="lbl_rec_slot">Chèn vào:</span>
-                      <span id="activeSlotSummary" class="auto-slot-val" data-i18n="slot_auto_loading">Đang chọn...</span>
-                      <span id="activeSlotBadge" class="slot-badge rec">★ ĐỀ XUẤT</span>
-                      <span id="activeSlotHint" class="auto-slot-hint"></span>
+                      <span id="activeSlotSummary" class="auto-slot-val" data-i18n="slot_auto_loading">🎯 Chế độ nạp: Vào game là Tiếng Việt ngay (Ghi đè slot mặc định • 1 chạm khôi phục bản gốc)</span>
+                      <span id="activeSlotBadge" class="slot-badge rec hidden">★ MẶC ĐỊNH</span>
+                      <span id="activeSlotHint" class="auto-slot-hint hidden"></span>
                     </div>
                   </div>
                   <button id="btnToggleSlotDrawer" type="button" class="btn btn-ghost btn-sm compact-slot-btn" aria-expanded="false">
-                    <span data-i18n="btn_change_slot">Đổi</span> <span id="slotDrawerChevron">▾</span>
+                    <span data-i18n="btn_adv_inject_opt">⚙ Tùy chọn nạp nâng cao</span> <span id="slotDrawerChevron">▾</span>
                   </button>
                 </div>
 
-                <!-- Inline Quick Slot Picker (Hidden unless user clicks "Đổi") -->
+                <!-- Collapsible Advanced Inject Options (Closed by default) -->
                 <div id="inlineSlotCollapse" class="inline-collapse hidden">
-                  <div id="slotCardsGridQuick" class="slot-cards-grid"></div>
+                  <div id="injectModeSegmentedQuick" class="inject-mode-toggle" role="group">
+                    <button type="button" class="seg-btn active" data-inject-mode="direct_override" data-i18n="inject_mode_direct">Mặc định: Ghi đè trực tiếp (Khuyên dùng)</button>
+                    <button type="button" class="seg-btn" data-inject-mode="secondary_slot" data-i18n="inject_mode_secondary">Nâng cao: Bơm vào slot phụ (pl/es/pt...)</button>
+                  </div>
+                  <div id="secondarySlotPickerQuickWrap" class="hidden">
+                    <div id="slotCardsGridQuick" class="slot-cards-grid"></div>
+                  </div>
                 </div>
 
                 <!-- Contextual Diagnostic + Unreal AES Key Box (auto-shown when 0 slots or AES set) -->
@@ -563,7 +578,13 @@
                 </div>
                 <div class="control-block" style="margin-bottom:8px;">
                   <label class="sub-label" data-i18n="lbl_rec_slot">Slot chèn vào game</label>
-                  <div id="slotCardsGrid" class="slot-cards-grid"></div>
+                  <div id="injectModeSegmentedSettings" class="inject-mode-toggle" role="group">
+                    <button type="button" class="seg-btn active" data-inject-mode="direct_override" data-i18n="inject_mode_direct">Mặc định: Ghi đè trực tiếp (Khuyên dùng)</button>
+                    <button type="button" class="seg-btn" data-inject-mode="secondary_slot" data-i18n="inject_mode_secondary">Nâng cao: Bơm vào slot phụ (pl/es/pt...)</button>
+                  </div>
+                  <div id="secondarySlotPickerSettingsWrap" class="hidden">
+                    <div id="slotCardsGrid" class="slot-cards-grid"></div>
+                  </div>
                 </div>
                 <div id="slotGuideBox" class="slot-guide-box" style="margin-top:8px;" data-i18n="slot_guide_default">
                   Chọn 1 slot ở trên để xem hướng dẫn bật ngôn ngữ trong Settings game.
@@ -752,10 +773,10 @@
             <div class="card-header">
               <div>
                 <h2 data-i18n="app_update_card_title">Cập nhật Ứng dụng (GitHub Releases)</h2>
-                <p id="appUpdateStatusText" class="mono-sub" data-i18n="app_update_status_idle">Phiên bản hiện tại: v1.0.3</p>
+                <p id="appUpdateStatusText" class="mono-sub" data-i18n="app_update_status_idle">Phiên bản hiện tại: v1.0.4</p>
               </div>
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <span id="appVersionBadge" class="badge">v1.0.3</span>
+                <span id="appVersionBadge" class="badge">v1.0.4</span>
                 <button id="btnCheckAppUpdate" type="button" class="btn btn-outline btn-sm" data-i18n="btn_check_update">↻ Kiểm tra bản mới</button>
                 <button id="btnOpenUpdateModal" type="button" class="btn btn-primary btn-sm hidden" data-i18n="btn_view_update">⬆ Xem bản mới</button>
               </div>
@@ -1049,9 +1070,9 @@
       </div>
       <div class="modal-body">
         <div class="app-update-ver-row">
-          <span class="badge" id="lblUpdateCurrentVer">v1.0.3</span>
+          <span class="badge" id="lblUpdateCurrentVer">v1.0.4</span>
           <span>➔</span>
-          <span class="badge badge-safe" id="lblUpdateLatestVer">v1.0.3</span>
+          <span class="badge badge-safe" id="lblUpdateLatestVer">v1.0.4</span>
           <span id="lblUpdateReleaseDate" class="mono-mini"></span>
         </div>
         <div id="lblUpdateAssetMeta" class="mono-mini" style="opacity:0.85;"></div>

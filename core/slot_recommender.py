@@ -43,10 +43,12 @@ def rank_inject_slots(
     detected_slots: List[Dict[str, Any]],
     source_lang: str,
     target_lang: str,
+    inject_mode: str = "direct_override",
 ) -> List[Dict[str, Any]]:
-    """Rank detected game slots with '★ ĐỀ XUẤT' recommendations and Settings instructions."""
+    """Rank detected game slots: default 'direct_override' locks primary game language; 'secondary_slot' recommends Latin fallback slots."""
     tgt = (target_lang or "vi").strip()
     src = (source_lang or "en").strip()
+    mode = "secondary_slot" if str(inject_mode or "").strip().lower() == "secondary_slot" else "direct_override"
     tgt_low = tgt.lower()
     src_low = src.lower()
     tgt_is_vi = tgt_low == "vi"
@@ -54,6 +56,45 @@ def rank_inject_slots(
     tgt_is_latin = tgt in LATIN_SLOTS or tgt_low.split("-")[0] in ("fr", "es", "de", "pt", "pl", "it", "vi", "en")
     only_one_slot = len(detected_slots) == 1
     ranked: List[Dict[str, Any]] = []
+
+    if mode == "direct_override":
+        has_exact_src = any(str(s.get("slot_id") or "").lower() == src_low for s in detected_slots)
+        has_en_fallback = any(str(s.get("slot_id") or "").lower() == "en" for s in detected_slots)
+        for idx, slot in enumerate(detected_slots):
+            sid = slot["slot_id"]
+            sid_low = sid.lower()
+            is_primary = (sid_low == src_low) or (not has_exact_src and ((sid_low == "en") or (not has_en_fallback and idx == 0)))
+            label = slot.get("label") or HUMAN_LANG_NAME.get(sid, sid.upper())
+            entry = dict(slot)
+            entry["display_name"] = label
+            if is_primary:
+                prio = 0
+                rec = True
+                if tgt_is_vi:
+                    badge = "★ MẶC ĐỊNH (Vào game là Tiếng Việt)"
+                    note = f"★ MẶC ĐỊNH • Ghi đè trực tiếp ngôn ngữ đang chạy ({label}) — Vào game hiện Tiếng Việt ngay (khôi phục gốc 1 chạm)"
+                    howto = "Vào game hiện Tiếng Việt ngay (không cần đổi ngôn ngữ trong Settings)"
+                else:
+                    tgt_name = HUMAN_LANG_NAME.get(tgt, tgt)
+                    badge = "★ MẶC ĐỊNH (Ghi đè trực tiếp)"
+                    note = f"★ MẶC ĐỊNH • Ghi đè trực tiếp ngôn ngữ đang chạy ({label}) sang {tgt_name} (khôi phục gốc 1 chạm)"
+                    howto = f"Vào game dùng ngay ngôn ngữ mặc định ({label})"
+            else:
+                is_latin_slot = (sid in LATIN_SLOTS) or (sid_low in ("pt-br", "ptbr", "en-us", "en-gb"))
+                prio = 20 if is_latin_slot else 40
+                rec = False
+                badge = "SLOT PHỤ"
+                note = f"Slot ngôn ngữ phụ ({label}) — chỉ dùng khi bật chế độ Nâng cao"
+                howto = f"Settings game ➔ Language ➔ {label}"
+            entry["priority"] = prio
+            entry["recommended"] = rec
+            entry["badge"] = badge
+            entry["note"] = note
+            entry["settings_guide"] = howto
+            ranked.append(entry)
+
+        ranked.sort(key=lambda item: (item["priority"], -item.get("count", 0), item["slot_id"]))
+        return ranked
 
     for slot in detected_slots:
         sid = slot["slot_id"]
@@ -132,8 +173,6 @@ def rank_inject_slots(
                     rec = False
                     badge = "GHI ĐÈ GỐC"
                     note = f"Ghi đè trực tiếp lên ngôn ngữ nguồn ({label})"
-                howto = f"Vào game dùng ngay ngôn ngữ mặc định ({label})"
-                note = f"Ghi đè trực tiếp lên ngôn ngữ nguồn ({label})"
                 howto = f"Vào game dùng ngay ngôn ngữ mặc định ({label})"
             else:
                 prio = 35

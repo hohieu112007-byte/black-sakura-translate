@@ -501,19 +501,280 @@ def _read_utoc_locres_bytes(utoc_path: Path, internal_rel: str, aes_key: Optiona
     return None
 
 
+_REPAK_CAPS_CACHE: Optional[Dict[str, Any]] = None
+
+
+def _get_repak_pack_capabilities() -> Dict[str, Any]:
+    """Inspect `repak pack --help` once and cache CLI flags for mount point & version."""
+    global _REPAK_CAPS_CACHE
+    if _REPAK_CAPS_CACHE is not None:
+        return dict(_REPAK_CAPS_CACHE)
+    caps: Dict[str, Any] = {
+        "mount_flag": "--mount-point",
+        "has_version": True,
+        "has_quiet": True,
+        "supported_versions": {"V0", "V1", "V2", "V3", "V4", "V5", "V6", "V7", "V8A", "V8B", "V9", "V10", "V11"},
+    }
+    if not DEFAULT_REPAK.exists():
+        return caps
+    try:
+        proc = _run_tool([str(DEFAULT_REPAK), "pack", "--help"], timeout=15)
+        help_txt = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        if "--mount-point" in help_txt:
+            caps["mount_flag"] = "--mount-point"
+        elif re.search(r"(?:^|\s)-m(?:,|\s)", help_txt):
+            caps["mount_flag"] = "-m"
+        caps["has_version"] = "--version" in help_txt
+        caps["has_quiet"] = ("--quiet" in help_txt) or bool(re.search(r"(?:^|\s)-q(?:,|\s)", help_txt))
+        m_vers = re.search(r"\[possible values:\s*([^\]]+)\]", help_txt)
+        if m_vers:
+            parsed_vers = {v.strip() for v in m_vers.group(1).split(",") if v.strip()}
+            if parsed_vers:
+                caps["supported_versions"] = parsed_vers
+    except Exception as exc:
+        logger.debug("Failed to probe repak pack --help: %s", exc)
+    _REPAK_CAPS_CACHE = dict(caps)
+    return caps
+
+
+def _inspect_pak_header_info(pak_path: Path, aes_key: Optional[str] = None) -> Dict[str, Any]:
+    """Read Mount Point and Pak Version from `repak info <pak_path>`."""
+    out: Dict[str, Any] = {"mount_point": "../../../", "raw_mount_point": "../../../", "pak_version": None}
+    if not DEFAULT_REPAK.exists() or not pak_path.exists():
+        return out
+    try:
+        proc = _run_tool(_repak_cmd(["info", str(pak_path)], aes_key=aes_key), timeout=30)
+        if proc.returncode == 0:
+            txt = proc.stdout or ""
+            m_mp = re.search(r"(?im)^\s*mount\s*point\s*:\s*(.+?)\s*$", txt)
+            if m_mp and m_mp.group(1).strip():
+                raw_mp = m_mp.group(1).strip().replace("\\", "/")
+                if not raw_mp.endswith("/"):
+                    raw_mp += "/"
+                out["raw_mount_point"] = raw_mp
+            m_ver = re.search(r"(?im)^\s*version\s*:\s*(V\d+[AB]?)\b", txt) or re.search(r"\b(V\d+[AB]?)\b", txt)
+            if m_ver:
+                out["pak_version"] = m_ver.group(1)
+    except Exception as exc:
+        logger.debug("repak info failed on %s: %s", pak_path, exc)
+    return out
+
+
 def _detect_pak_version(pak_path: Path, aes_key: Optional[str] = None) -> Optional[str]:
     """Inspect .pak header version via `repak info` so mod paks match the target engine version."""
-    if not DEFAULT_REPAK.exists() or not pak_path.exists():
-        return None
-    try:
-        proc = _run_tool(_repak_cmd(["info", str(pak_path)], aes_key=aes_key))
-        if proc.returncode == 0:
-            m = re.search(r"\b(V\d+[AB]?)\b", proc.stdout or "")
-            if m:
-                return m.group(1)
-    except Exception:
-        pass
-    return None
+    return _inspect_pak_header_info(pak_path, aes_key=aes_key).get("pak_version")
+
+
+def _infer_unreal_project_name(
+    game_dir: Path,
+    paks_dir: Optional[Path] = None,
+    raw_mount_point: str = "",
+) -> str:
+    """Infer Unreal <ProjectName> so internal paths always retain '<ProjectName>/Content/...'."""
+    mp_clean = re.sub(r"^(?:\.\./)+", "", (raw_mount_point or "").replace("\\", "/")).strip("/")
+    if mp_clean:
+        first = mp_clean.split("/")[0]
+        if first and first.lower() not in ("content", "engine", "paks"):
+            return first
+
+    if paks_dir is not None:
+        try:
+            # Expected layouts: <game_dir>/<ProjectName>/Content/Paks  OR <game_dir>/Content/Paks
+            if paks_dir.parent.name.lower() == "content":
+                proj_dir = paks_dir.parent.parent
+                if proj_dir.name and proj_dir.name.lower() not in ("engine", "paks"):
+                    if proj_dir.resolve() != game_dir.resolve():
+                        return proj_dir.name
+        except Exception:
+            pass
+
+    for cand in sorted(game_dir.glob("*/Content/Paks")):
+        if cand.is_dir() and cand.parent.parent.name.lower() != "engine":
+            return cand.parent.parent.name
+    for cand in sorted(game_dir.glob("*/Content")):
+        if cand.is_dir() and cand.parent.name.lower() != "engine":
+            return cand.parent.name
+    return ""
+
+
+def _normalize_internal_locres_path(
+    raw_rel: str,
+    game_dir: Path,
+    paks_dir: Optional[Path] = None,
+    raw_mount_point: str = "",
+) -> str:
+    """Normalize .locres pak path: strip '../../../', collapse 'Content/Content/', keep '<ProjectName>/Content/...'."""
+    rel = (raw_rel or "").strip().strip('"').replace("\\", "/")
+    rel = re.sub(r"^(?:\.\./)+", "", rel).lstrip("/")
+    rel = re.sub(r"(?i)(?:^|/)content/content/", lambda m: ("/" if m.group(0).startswith("/") else "") + "Content/", rel)
+    proj_name = _infer_unreal_project_name(game_dir, paks_dir=paks_dir, raw_mount_point=raw_mount_point)
+    if proj_name:
+        double_proj = f"{proj_name}/{proj_name}/"
+        while rel.lower().startswith(double_proj.lower()):
+            rel = rel[len(proj_name) + 1 :]
+        if rel.lower().startswith("content/"):
+            rel = f"{proj_name}/{rel}"
+    return rel
+
+
+def _parse_locres_path_parts(norm_rel: str) -> Dict[str, str]:
+    """Split normalized '<Project>/Content/Localization/<Target>/<Culture>/<File>.locres' cleanly."""
+    clean = (norm_rel or "").replace("\\", "/").strip("/")
+    parts = [p for p in clean.split("/") if p]
+    if len(parts) >= 3:
+        return {
+            "internal_path": clean,
+            "loc_root_prefix": "/".join(parts[:-2]),
+            "culture": parts[-2],
+            "locres_filename": parts[-1],
+        }
+    if len(parts) == 2:
+        return {
+            "internal_path": clean,
+            "loc_root_prefix": "",
+            "culture": parts[0],
+            "locres_filename": parts[1],
+        }
+    return {
+        "internal_path": clean,
+        "loc_root_prefix": "",
+        "culture": "en",
+        "locres_filename": parts[0] if parts else "Game.locres",
+    }
+
+
+def build_unreal_target_cultures(
+    inject_mode: str,
+    source_culture: str,
+    target_slot_culture: str = "",
+    target_output_lang: str = "vi",
+) -> List[str]:
+    """Build deduplicated Unreal culture folder list for direct-override cloning or secondary-slot injection."""
+    mode = "secondary_slot" if str(inject_mode or "").strip().lower() == "secondary_slot" else "direct_override"
+    src_c = (source_culture or "en").strip() or "en"
+    tgt_slot = (target_slot_culture or src_c).strip() or src_c
+    if mode == "secondary_slot":
+        return [tgt_slot]
+
+    candidates = [src_c, "en", "en-US", "en-GB", "vi", "vi-VN"]
+    out_lang = (target_output_lang or "").strip()
+    if out_lang:
+        candidates.append(out_lang)
+
+    seen_low: set[str] = set()
+    result: List[str] = []
+    for c in candidates:
+        clean_c = (c or "").strip().strip("/\\")
+        if not clean_c:
+            continue
+        low = clean_c.lower()
+        if low in seen_low:
+            continue
+        seen_low.add(low)
+        result.append(clean_c)
+    return result
+
+
+def cleanup_old_sakuga_mod_paks(game_dir: str | Path, paks_dir: Optional[str | Path] = None) -> List[str]:
+    """Remove any old pakchunk99-SakugaLoc_P.pak/.sig across Content/Paks and Content/Paks/~mods to prevent load conflicts."""
+    root = Path(game_dir)
+    cand_paks_dirs: List[Path] = []
+    if paks_dir:
+        cand_paks_dirs.append(Path(paks_dir))
+    info = inspect_unreal_paks(root)
+    if info.get("paks_dir"):
+        cand_paks_dirs.append(Path(info["paks_dir"]))
+    for extra in ([root / "Content" / "Paks"] + list(root.glob("*/Content/Paks"))):
+        if extra.is_dir():
+            cand_paks_dirs.append(extra)
+
+    removed: List[str] = []
+    visited_dirs: set[str] = set()
+    mod_names = (
+        "pakchunk99-SakugaLoc_P.pak",
+        "pakchunk99-SakugaLoc_P.sig",
+        "pakchunk99-SakugaLoc_P.utoc",
+        "pakchunk99-SakugaLoc_P.ucas",
+    )
+    for base in cand_paks_dirs:
+        for folder in (base, base / "~mods"):
+            norm_dir = os.path.normcase(os.path.abspath(str(folder)))
+            if norm_dir in visited_dirs or not folder.is_dir():
+                continue
+            visited_dirs.add(norm_dir)
+            for fname in mod_names:
+                fp = folder / fname
+                if fp.exists() and fp.is_file():
+                    try:
+                        fp.unlink()
+                        removed.append(str(fp))
+                    except OSError as exc:
+                        logger.warning("Could not remove stale mod file %s: %s", fp, exc)
+            if folder.name == "~mods":
+                try:
+                    if not any(folder.iterdir()):
+                        folder.rmdir()
+                except OSError:
+                    pass
+    return removed
+
+
+def verify_packed_unreal_mod(
+    output_pak: str | Path,
+    expected_internal_paths: List[str],
+    mount_point: str = "../../../",
+    cloned_cultures: Optional[List[str]] = None,
+    has_pak_signature: bool = False,
+) -> Dict[str, Any]:
+    """Verify generated _P.pak via file size, `repak info`, and `repak list` coverage of all expected paths."""
+    pak = Path(output_pak)
+    if not pak.exists() or not pak.is_file():
+        raise RuntimeError(f"Kiểm định thất bại: không tìm thấy file {pak.name} sau khi đóng gói.")
+    size_bytes = int(pak.stat().st_size)
+    if size_bytes <= 1024:
+        raise RuntimeError(f"Kiểm định thất bại: file {pak.name} quá nhỏ ({size_bytes} bytes), dữ liệu bị rỗng.")
+    if not DEFAULT_REPAK.exists():
+        raise RuntimeError("Kiểm định thất bại: không tìm thấy công cụ repak.exe để chạy `repak list`.")
+
+    hdr = _inspect_pak_header_info(pak)
+    proc_list = _run_tool([str(DEFAULT_REPAK), "list", str(pak)], timeout=30)
+    if proc_list.returncode != 0:
+        err = (proc_list.stderr or proc_list.stdout or "").strip()
+        raise RuntimeError(f"Kiểm định `repak list` thất bại trên {pak.name}: {err}")
+
+    actual_paths: List[str] = []
+    for raw_ln in (proc_list.stdout or "").splitlines():
+        rel = raw_ln.strip().strip('"').replace("\\", "/").lstrip("/")
+        if rel:
+            actual_paths.append(rel)
+
+    for ap in actual_paths:
+        if "content/content/" in ap.lower():
+            raise RuntimeError(f"Kiểm định thất bại: phát hiện lồng đôi đường dẫn 'Content/Content/' trong {pak.name}: {ap}")
+
+    actual_low = {ap.lower() for ap in actual_paths}
+    missing = [
+        exp for exp in expected_internal_paths
+        if exp.strip().replace("\\", "/").lstrip("/").lower() not in actual_low
+    ]
+    if missing:
+        raise RuntimeError(
+            f"Kiểm định thất bại: {pak.name} thiếu {len(missing)} đường dẫn .locres dự kiến ({', '.join(missing[:3])})."
+        )
+
+    return {
+        "ok": True,
+        "packed_file": str(pak),
+        "output_path": str(pak),
+        "filename": pak.name,
+        "size_bytes": size_bytes,
+        "mount_point": hdr.get("raw_mount_point") or mount_point,
+        "pak_version": hdr.get("pak_version") or "V11",
+        "cloned_cultures": list(cloned_cultures or []),
+        "verified_paths": actual_paths,
+        "verified_count": len(actual_paths),
+        "has_pak_signature": bool(has_pak_signature),
+    }
 
 
 def verify_unreal_aes_key(game_dir: str | Path, raw_key: str) -> Dict[str, Any]:
@@ -657,12 +918,33 @@ def scan_unreal_localization_detailed(
     """3-Tier Unreal scanner: (1) direct/saved key via repak+retoc, (2) AESDumpster static scan, (3) AES_KEY_REQUIRED."""
     root = Path(game_dir)
     info = inspect_unreal_paks(root)
+    paks_dir_path = Path(info["paks_dir"]) if info.get("paks_dir") else (root / "Content" / "Paks")
     norm_key = _safe_norm_aes_key(aes_key)
     discovered_key = ""
 
-    def _run_tier1(active_key: str) -> Tuple[List[Dict[str, Any]], bool]:
+    def _run_tier1(active_key: str) -> Tuple[List[Dict[str, Any]], bool, Dict[str, Any]]:
         slots: Dict[str, Dict[str, Any]] = {}
         aes_blocked = False
+        collected_paths: List[str] = []
+        collected_cultures: List[str] = []
+        primary_pak_path = ""
+        primary_pak_version = ""
+        primary_raw_mp = "../../../"
+
+        def _track_locres_meta(norm_rel: str, pak_file: str = "", pak_ver: str = "", raw_mp: str = "../../../") -> None:
+            nonlocal primary_pak_path, primary_pak_version, primary_raw_mp
+            parts = _parse_locres_path_parts(norm_rel)
+            if norm_rel and norm_rel not in collected_paths:
+                collected_paths.append(norm_rel)
+            cult = parts.get("culture") or ""
+            if cult and cult not in collected_cultures:
+                collected_cultures.append(cult)
+            if pak_file and not primary_pak_path:
+                primary_pak_path = pak_file
+            if pak_ver and not primary_pak_version:
+                primary_pak_version = pak_ver
+            if raw_mp and raw_mp != "../../../" and primary_raw_mp == "../../../":
+                primary_raw_mp = raw_mp
 
         # A. Loose Content/Localization/**/<lang>/*.locres
         for locres_path in root.rglob("*.locres"):
@@ -670,6 +952,13 @@ def scan_unreal_localization_detailed(
                 continue
             if any(part.lower() == "~mods" for part in locres_path.parts):
                 continue
+            try:
+                raw_rel_loose = locres_path.relative_to(root).as_posix()
+            except ValueError:
+                raw_rel_loose = locres_path.name
+            norm_loose = _normalize_internal_locres_path(raw_rel_loose, root, paks_dir=paks_dir_path)
+            parts = _parse_locres_path_parts(norm_loose)
+            _track_locres_meta(norm_loose)
             lang_dir = locres_path.parent.name
             code = _normalize_ue_lang(lang_dir)
             slot = slots.setdefault(
@@ -700,27 +989,49 @@ def scan_unreal_localization_detailed(
                         if _is_aes_error_output(proc.stdout, proc.stderr):
                             aes_blocked = True
                         continue
+                    locres_lines: List[str] = []
                     for line in proc.stdout.splitlines():
                         rel = line.strip().strip('"').replace("\\", "/").lstrip("/")
                         if rel.lower().endswith(".locres"):
-                            parts = [p for p in rel.split("/") if p]
-                            lang_dir = parts[-2] if len(parts) >= 2 else "en"
-                            code = _normalize_ue_lang(lang_dir)
-                            slot = slots.setdefault(
-                                code,
-                                {
-                                    "slot_id": code,
-                                    "raw_code": lang_dir,
-                                    "provider": "Unreal .pak (repak)",
-                                    "files": [],
-                                    "pak_entries": [],
-                                    "utoc_entries": [],
-                                    "count": 0,
-                                },
-                            )
-                            if active_key:
-                                slot["aes_key"] = active_key
-                            slot["pak_entries"].append({"pak_path": str(pak), "internal_path": rel})
+                            locres_lines.append(rel)
+                    if not locres_lines:
+                        continue
+                    hdr_info = _inspect_pak_header_info(pak, aes_key=active_key)
+                    raw_mp = hdr_info.get("raw_mount_point") or "../../../"
+                    pak_ver = hdr_info.get("pak_version") or "V11"
+                    for raw_rel in locres_lines:
+                        norm_rel = _normalize_internal_locres_path(raw_rel, root, paks_dir=paks_dir_path, raw_mount_point=raw_mp)
+                        parts = _parse_locres_path_parts(norm_rel)
+                        _track_locres_meta(norm_rel, pak_file=str(pak), pak_ver=pak_ver, raw_mp=raw_mp)
+                        lang_dir = parts["culture"]
+                        code = _normalize_ue_lang(lang_dir)
+                        slot = slots.setdefault(
+                            code,
+                            {
+                                "slot_id": code,
+                                "raw_code": lang_dir,
+                                "provider": "Unreal .pak (repak)",
+                                "files": [],
+                                "pak_entries": [],
+                                "utoc_entries": [],
+                                "count": 0,
+                            },
+                        )
+                        if active_key:
+                            slot["aes_key"] = active_key
+                        slot["pak_entries"].append(
+                            {
+                                "pak_path": str(pak),
+                                "raw_internal_path": raw_rel,
+                                "internal_path": norm_rel,
+                                "loc_root_prefix": parts["loc_root_prefix"],
+                                "culture": lang_dir,
+                                "locres_filename": parts["locres_filename"],
+                                "mount_point": "../../../",
+                                "raw_pak_mount_point": raw_mp,
+                                "pak_version": pak_ver,
+                            }
+                        )
                 except Exception as exc:
                     logger.debug("repak list failed on %s: %s", pak, exc)
 
@@ -736,10 +1047,12 @@ def scan_unreal_localization_detailed(
                             aes_blocked = True
                         continue
                     for line in proc.stdout.splitlines():
-                        rel = line.strip().strip('"').replace("\\", "/").lstrip("/")
-                        if rel.lower().endswith(".locres"):
-                            parts = [p for p in rel.split("/") if p]
-                            lang_dir = parts[-2] if len(parts) >= 2 else "en"
+                        raw_rel = line.strip().strip('"').replace("\\", "/").lstrip("/")
+                        if raw_rel.lower().endswith(".locres"):
+                            norm_rel = _normalize_internal_locres_path(raw_rel, root, paks_dir=paks_dir_path)
+                            parts = _parse_locres_path_parts(norm_rel)
+                            _track_locres_meta(norm_rel, pak_file=str(utoc), pak_ver="V11")
+                            lang_dir = parts["culture"]
                             code = _normalize_ue_lang(lang_dir)
                             slot = slots.setdefault(
                                 code,
@@ -755,7 +1068,19 @@ def scan_unreal_localization_detailed(
                             )
                             if active_key:
                                 slot["aes_key"] = active_key
-                            slot["utoc_entries"].append({"utoc_path": str(utoc), "internal_path": rel})
+                            slot["utoc_entries"].append(
+                                {
+                                    "utoc_path": str(utoc),
+                                    "raw_internal_path": raw_rel,
+                                    "internal_path": norm_rel,
+                                    "loc_root_prefix": parts["loc_root_prefix"],
+                                    "culture": lang_dir,
+                                    "locres_filename": parts["locres_filename"],
+                                    "mount_point": "../../../",
+                                    "raw_pak_mount_point": "../../../",
+                                    "pak_version": "V11",
+                                }
+                            )
                 except Exception as exc:
                     logger.debug("retoc list failed on %s: %s", utoc, exc)
 
@@ -768,7 +1093,13 @@ def scan_unreal_localization_detailed(
             real_count = 0
             if pak_entries and len(pak_entries) <= 15:
                 for item in pak_entries:
-                    raw = _read_pak_file_bytes(Path(item["pak_path"]), item["internal_path"], aes_key=active_key)
+                    raw = _read_pak_file_bytes(
+                        Path(item["pak_path"]),
+                        item.get("raw_internal_path") or item["internal_path"],
+                        aes_key=active_key,
+                    )
+                    if not raw and item.get("raw_internal_path") and item["raw_internal_path"] != item["internal_path"]:
+                        raw = _read_pak_file_bytes(Path(item["pak_path"]), item["internal_path"], aes_key=active_key)
                     if raw:
                         try:
                             real_count += sum(len(ns["keys"]) for ns in parse_locres_bytes_python(raw)["namespaces"])
@@ -776,7 +1107,13 @@ def scan_unreal_localization_detailed(
                             pass
             elif utoc_entries and len(utoc_entries) <= 5:
                 for item in utoc_entries:
-                    raw = _read_utoc_locres_bytes(Path(item["utoc_path"]), item["internal_path"], aes_key=active_key)
+                    raw = _read_utoc_locres_bytes(
+                        Path(item["utoc_path"]),
+                        item.get("raw_internal_path") or item["internal_path"],
+                        aes_key=active_key,
+                    )
+                    if not raw and item.get("raw_internal_path") and item["raw_internal_path"] != item["internal_path"]:
+                        raw = _read_utoc_locres_bytes(Path(item["utoc_path"]), item["internal_path"], aes_key=active_key)
                     if raw:
                         try:
                             real_count += sum(len(ns["keys"]) for ns in parse_locres_bytes_python(raw)["namespaces"])
@@ -784,10 +1121,30 @@ def scan_unreal_localization_detailed(
                             pass
             slot["count"] = real_count if real_count > 0 else 100
 
-        return list(slots.values()), aes_blocked
+        proj_name = _infer_unreal_project_name(root, paks_dir=paks_dir_path, raw_mount_point=primary_raw_mp)
+        primary_parts = _parse_locres_path_parts(collected_paths[0]) if collected_paths else {}
+        loc_meta: Optional[Dict[str, Any]] = None
+        if collected_paths or primary_pak_path:
+            loc_meta = {
+                "pak_path": primary_pak_path,
+                "mount_point": "../../../",
+                "raw_pak_mount_point": primary_raw_mp,
+                "pak_version": primary_pak_version or "V11",
+                "project_name": proj_name,
+                "internal_locres_paths": collected_paths,
+                "loc_root_prefix": primary_parts.get("loc_root_prefix", ""),
+                "source_culture": primary_parts.get("culture", "en"),
+                "locres_filename": primary_parts.get("locres_filename", "Game.locres"),
+                "detected_cultures": collected_cultures,
+                "paks_dir": info["paks_dir"],
+                "is_iostore": info["is_iostore"],
+                "has_pak_signature": info["has_pak_signature"],
+            }
+
+        return list(slots.values()), aes_blocked, (loc_meta or {})
 
     # Tier 1
-    slots_list, aes_blocked = _run_tier1(norm_key)
+    slots_list, aes_blocked, unreal_loc_meta = _run_tier1(norm_key)
     is_aes_encrypted = bool(norm_key or aes_blocked)
 
     # Tier 2: Static AESDumpster discovery when encrypted & no key supplied yet
@@ -796,7 +1153,7 @@ def scan_unreal_localization_detailed(
         if dump_res.get("ok") and dump_res.get("aes_key"):
             discovered_key = dump_res["aes_key"]
             is_aes_encrypted = True
-            slots_list, aes_blocked = _run_tier1(discovered_key)
+            slots_list, aes_blocked, unreal_loc_meta = _run_tier1(discovered_key)
 
     # Tier 3: Structured AES_KEY_REQUIRED if still blocked
     error_code: Optional[str] = None
@@ -821,6 +1178,7 @@ def scan_unreal_localization_detailed(
         "discovered_aes_key": discovered_key,
         "error_code": error_code,
         "diagnostic": diagnostic,
+        "unreal_loc_meta": unreal_loc_meta or None,
     }
 
 
@@ -1047,16 +1405,22 @@ def extract_unreal_slot_entries(game_dir: str | Path, slot_info: Dict[str, Any])
     if pak_entries and DEFAULT_REPAK.exists():
         for item in pak_entries:
             pak_path = Path(item["pak_path"])
+            raw_rel = (item.get("raw_internal_path") or item["internal_path"]).lstrip("/")
             rel = item["internal_path"].lstrip("/")
-            raw = _read_pak_file_bytes(pak_path, rel, aes_key=aes_key)
+            raw = _read_pak_file_bytes(pak_path, raw_rel, aes_key=aes_key)
+            if not raw and raw_rel != rel:
+                raw = _read_pak_file_bytes(pak_path, rel, aes_key=aes_key)
             if raw:
                 _consume_locres_bytes(raw, Path(rel).name, origin_pak=str(pak_path), internal_rel=rel)
 
     if utoc_entries and _resolve_retoc_path():
         for item in utoc_entries:
             utoc_path = Path(item["utoc_path"])
+            raw_rel = (item.get("raw_internal_path") or item["internal_path"]).lstrip("/")
             rel = item["internal_path"].lstrip("/")
-            raw = _read_utoc_locres_bytes(utoc_path, rel, aes_key=aes_key)
+            raw = _read_utoc_locres_bytes(utoc_path, raw_rel, aes_key=aes_key)
+            if not raw and raw_rel != rel:
+                raw = _read_utoc_locres_bytes(utoc_path, rel, aes_key=aes_key)
             if raw:
                 _consume_locres_bytes(raw, Path(rel).name, origin_pak=str(utoc_path), internal_rel=rel)
 
@@ -1069,9 +1433,14 @@ def apply_unreal_translations(
     translations: Dict[str, str],
     inject_slot_info: Dict[str, Any],
     backup_cb=None,
+    inject_mode: str = "direct_override",
+    target_lang: str = "vi",
+    source_slot_code: str = "",
+    unreal_loc_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Patch loose .locres directly or build Content/Paks/~mods/pakchunk99-SakugaLoc_P.pak via repak."""
+    """Patch loose .locres directly or build verified Content/Paks/[~mods/]pakchunk99-SakugaLoc_P.pak via repak."""
     root = Path(game_dir)
+    mode = "secondary_slot" if str(inject_mode or "").strip().lower() == "secondary_slot" else "direct_override"
     updates_by_ns_key: Dict[Tuple[str, str], str] = {}
     for e in source_entries:
         tr = translations.get(e.text) or translations.get(e.entry_id)
@@ -1084,6 +1453,50 @@ def apply_unreal_translations(
     # Case 1: Loose .locres files exist for inject_slot_info
     loose_files = [Path(p) for p in inject_slot_info.get("files", [])]
     if loose_files:
+        info = inspect_unreal_paks(root)
+        target_slot_c = (inject_slot_info.get("raw_code") or inject_slot_info.get("slot_id") or source_slot_code or "en").strip()
+        if mode == "direct_override":
+            cloned_cultures: List[str] = []
+            existing_to_backup: List[str] = []
+            new_to_track: List[str] = []
+            write_plan: List[Tuple[Path, bytes, int]] = []
+            for lf in loose_files:
+                if not lf.exists():
+                    continue
+                out_bytes, cnt = _patch_locres_bytes(lf.read_bytes(), updates_by_ns_key)
+                src_culture = lf.parent.name or target_slot_c
+                cults = build_unreal_target_cultures(mode, src_culture, target_slot_c, target_lang)
+                for c in cults:
+                    if c not in cloned_cultures:
+                        cloned_cultures.append(c)
+                    dest = lf.parent.parent / c / lf.name
+                    if dest.exists():
+                        existing_to_backup.append(str(dest))
+                    else:
+                        new_to_track.append(str(dest))
+                    write_plan.append((dest, out_bytes, cnt if c == src_culture else 0))
+            if backup_cb:
+                backup_cb(existing_to_backup, new_to_track)
+            for dest, payload, cnt in write_plan:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(payload)
+                updated += cnt
+            return {
+                "ok": True,
+                "updated": updated,
+                "mode": "loose_locres",
+                "has_pak_signature": info["has_pak_signature"],
+                "pack_verification": {
+                    "ok": True,
+                    "output_path": str(loose_files[0]),
+                    "packed_file": str(loose_files[0]),
+                    "filename": loose_files[0].name,
+                    "mount_point": "Loose .locres",
+                    "cloned_cultures": cloned_cultures,
+                    "has_pak_signature": info["has_pak_signature"],
+                },
+            }
+
         if backup_cb:
             backup_cb([str(p) for p in loose_files], [])
         for lf in loose_files:
@@ -1092,54 +1505,112 @@ def apply_unreal_translations(
             out_bytes, cnt = _patch_locres_bytes(lf.read_bytes(), updates_by_ns_key)
             lf.write_bytes(out_bytes)
             updated += cnt
-        return {"ok": True, "updated": updated, "mode": "loose_locres"}
+        return {
+            "ok": True,
+            "updated": updated,
+            "mode": "loose_locres",
+            "has_pak_signature": info["has_pak_signature"],
+            "pack_verification": {
+                "ok": True,
+                "output_path": str(loose_files[0]),
+                "packed_file": str(loose_files[0]),
+                "filename": loose_files[0].name,
+                "mount_point": "Loose .locres",
+                "cloned_cultures": [target_slot_c],
+                "has_pak_signature": info["has_pak_signature"],
+            },
+        }
 
-    # Case 2: Pak / UE5 IoStore (.utoc) localization -> emit clean unencrypted mod pak Content/Paks/~mods/pakchunk99-SakugaLoc_P.pak
+    # Case 2: Pak / UE5 IoStore (.utoc) localization -> emit verified unencrypted pakchunk99-SakugaLoc_P.pak
     pak_entries = inject_slot_info.get("pak_entries", [])
     utoc_entries = inject_slot_info.get("utoc_entries", [])
     aes_key = inject_slot_info.get("aes_key", "")
     if (pak_entries or utoc_entries) and DEFAULT_REPAK.exists():
         info = inspect_unreal_paks(root)
-        paks_dir = Path(info["paks_dir"])
+        meta = unreal_loc_meta if isinstance(unreal_loc_meta, dict) else {}
+        paks_dir = Path(meta.get("paks_dir") or info["paks_dir"])
+        paks_dir.mkdir(parents=True, exist_ok=True)
         mods_dir = paks_dir / "~mods"
-        mods_dir.mkdir(parents=True, exist_ok=True)
-        mod_pak_path = mods_dir / "pakchunk99-SakugaLoc_P.pak"
+        use_mods_dir = mods_dir.exists() and mods_dir.is_dir()
+        target_dir = mods_dir if use_mods_dir else paks_dir
+        mod_pak_path = target_dir / "pakchunk99-SakugaLoc_P.pak"
 
-        if mod_pak_path.exists():
-            if backup_cb:
-                backup_cb([str(mod_pak_path)], [])
-        else:
-            if backup_cb:
-                backup_cb([], [str(mod_pak_path)])
+        # Clean stale mod paks in BOTH Content/Paks/ and Content/Paks/~mods/ before packing, then ensure target_dir exists
+        cleanup_old_sakuga_mod_paks(root, paks_dir=paks_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        if backup_cb:
+            backup_cb([], [str(mod_pak_path)])
 
-        pak_ver = _detect_pak_version(Path(pak_entries[0]["pak_path"]), aes_key=aes_key) if pak_entries else "V11"
+        caps = _get_repak_pack_capabilities()
+        pak_ver = (meta.get("pak_version") or "").strip() or (
+            _detect_pak_version(Path(pak_entries[0]["pak_path"]), aes_key=aes_key) if pak_entries else "V11"
+        ) or "V11"
+        if pak_ver not in caps.get("supported_versions", set()):
+            pak_ver = "V11"
+        pack_mount_point = "../../../"
+        target_slot_culture = (inject_slot_info.get("raw_code") or inject_slot_info.get("slot_id") or source_slot_code or "en").strip()
+        expected_internal_paths: List[str] = []
+        cloned_cultures_all: List[str] = []
+
         with tempfile.TemporaryDirectory() as tmpdir:
             stage_root = Path(tmpdir) / "pak_stage"
             stage_root.mkdir(parents=True, exist_ok=True)
+
+            def _stage_locres_bytes(raw_src: bytes, item: Dict[str, Any]) -> None:
+                nonlocal updated
+                patched_bytes, cnt = _patch_locres_bytes(raw_src, updates_by_ns_key)
+                updated += cnt
+                raw_mp = item.get("raw_pak_mount_point") or meta.get("raw_pak_mount_point") or "../../../"
+                norm_rel = _normalize_internal_locres_path(
+                    item.get("internal_path") or "",
+                    root,
+                    paks_dir=paks_dir,
+                    raw_mount_point=raw_mp,
+                )
+                parts = _parse_locres_path_parts(norm_rel)
+                prefix = parts["loc_root_prefix"] or meta.get("loc_root_prefix") or ""
+                src_cult = parts["culture"] or meta.get("source_culture") or "en"
+                fname = parts["locres_filename"] or meta.get("locres_filename") or "Game.locres"
+                cults = build_unreal_target_cultures(mode, src_cult, target_slot_culture, target_lang)
+                for cult in cults:
+                    if cult not in cloned_cultures_all:
+                        cloned_cultures_all.append(cult)
+                    dest_rel = f"{prefix}/{cult}/{fname}" if prefix else f"{cult}/{fname}"
+                    dest_rel = dest_rel.lstrip("/")
+                    dest_loc = stage_root / dest_rel
+                    dest_loc.parent.mkdir(parents=True, exist_ok=True)
+                    dest_loc.write_bytes(patched_bytes)
+                    if dest_rel not in expected_internal_paths:
+                        expected_internal_paths.append(dest_rel)
+
             for item in pak_entries:
                 pak_path = Path(item["pak_path"])
+                raw_rel = (item.get("raw_internal_path") or item["internal_path"]).lstrip("/")
                 rel = item["internal_path"].lstrip("/")
-                raw_src = _read_pak_file_bytes(pak_path, rel, aes_key=aes_key)
-                if not raw_src:
-                    continue
-                patched_bytes, cnt = _patch_locres_bytes(raw_src, updates_by_ns_key)
-                dest_loc = stage_root / rel
-                dest_loc.parent.mkdir(parents=True, exist_ok=True)
-                dest_loc.write_bytes(patched_bytes)
-                updated += cnt
+                raw_src = _read_pak_file_bytes(pak_path, raw_rel, aes_key=aes_key)
+                if not raw_src and raw_rel != rel:
+                    raw_src = _read_pak_file_bytes(pak_path, rel, aes_key=aes_key)
+                if raw_src:
+                    _stage_locres_bytes(raw_src, item)
+
             for item in utoc_entries:
                 utoc_path = Path(item["utoc_path"])
+                raw_rel = (item.get("raw_internal_path") or item["internal_path"]).lstrip("/")
                 rel = item["internal_path"].lstrip("/")
-                raw_src = _read_utoc_locres_bytes(utoc_path, rel, aes_key=aes_key)
-                if not raw_src:
-                    continue
-                patched_bytes, cnt = _patch_locres_bytes(raw_src, updates_by_ns_key)
-                dest_loc = stage_root / rel
-                dest_loc.parent.mkdir(parents=True, exist_ok=True)
-                dest_loc.write_bytes(patched_bytes)
-                updated += cnt
-            cmd = [str(DEFAULT_REPAK), "pack", "--quiet"]
-            if pak_ver:
+                raw_src = _read_utoc_locres_bytes(utoc_path, raw_rel, aes_key=aes_key)
+                if not raw_src and raw_rel != rel:
+                    raw_src = _read_utoc_locres_bytes(utoc_path, rel, aes_key=aes_key)
+                if raw_src:
+                    _stage_locres_bytes(raw_src, item)
+
+            if not expected_internal_paths:
+                return {"ok": False, "updated": 0, "error": "Không trích xuất được tệp .locres gốc để đóng gói _P.pak."}
+
+            cmd = [str(DEFAULT_REPAK), "pack"]
+            if caps.get("has_quiet", True):
+                cmd.append("--quiet")
+            cmd.extend([caps.get("mount_flag", "--mount-point"), pack_mount_point])
+            if caps.get("has_version", True) and pak_ver:
                 cmd.extend(["--version", pak_ver])
             cmd.extend([str(stage_root), str(mod_pak_path)])
             proc_pack = _run_tool(cmd)
@@ -1150,12 +1621,30 @@ def apply_unreal_translations(
                     "error": f"repak pack thất bại: {(proc_pack.stderr or proc_pack.stdout or '').strip()}",
                 }
 
+        try:
+            verification = verify_packed_unreal_mod(
+                mod_pak_path,
+                expected_internal_paths=expected_internal_paths,
+                mount_point=pack_mount_point,
+                cloned_cultures=cloned_cultures_all,
+                has_pak_signature=info["has_pak_signature"],
+            )
+        except RuntimeError as ver_exc:
+            mod_pak_path.unlink(missing_ok=True)
+            return {
+                "ok": False,
+                "updated": 0,
+                "error": str(ver_exc),
+                "pack_verification": {"ok": False, "error": str(ver_exc)},
+            }
+
         return {
-            "ok": mod_pak_path.exists(),
+            "ok": True,
             "updated": updated,
             "mode": "mod_pak",
             "mod_pak": str(mod_pak_path),
             "has_pak_signature": info["has_pak_signature"],
+            "pack_verification": verification,
         }
 
     return {"ok": False, "updated": 0, "error": "Không tìm thấy tệp .locres đích."}

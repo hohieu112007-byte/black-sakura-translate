@@ -19,11 +19,11 @@ import time
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, File, HTTPException, Response, UploadFile
+from fastapi import Body, FastAPI, File, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -70,6 +70,7 @@ from extractors.localization_hub import (
 )
 from extractors.unreal_locres import (
     auto_dump_unreal_aes_keys,
+    cleanup_old_sakuga_mod_paks,
     inspect_unreal_paks,
     normalize_aes_key,
     verify_unreal_aes_key,
@@ -124,7 +125,7 @@ _tray_balloon_shown: bool = False
 _instance_mutex_handle: Optional[int] = None
 
 _APP_TITLE = "Black Sakura Translate"
-_APP_VERSION = "1.0.3"
+_APP_VERSION = "1.0.4"
 _GITHUB_REPO = "hohieu112007-byte/black-sakura-translate"
 _GITHUB_RELEASES_API = f"https://api.github.com/repos/{_GITHUB_REPO}/releases/latest"
 _GITHUB_RELEASES_PAGE = f"https://github.com/{_GITHUB_REPO}/releases"
@@ -298,6 +299,7 @@ class ScanRequest(BaseModel):
 class SlotRankRequest(BaseModel):
     source_lang: str = "en"
     target_lang: str = "vi"
+    inject_mode: Optional[str] = None
     current_inject_slot: Optional[str] = None
     persist: bool = False
 
@@ -313,6 +315,7 @@ class UpdateProfileRequest(BaseModel):
     style_skill_id: Optional[str] = None
     lang_skill_override: Optional[str] = None
     compiled_style_card: Optional[str] = None
+    inject_mode: Optional[str] = None
     inject_slot: Optional[str] = None
     source_lang: Optional[str] = None
     target_lang: Optional[str] = None
@@ -329,6 +332,7 @@ class StartTranslateRequest(BaseModel):
     game_id: str
     source_lang: str = "en"
     target_lang: str = "vi"
+    inject_mode: Optional[str] = None
     inject_slot: str
     scope: str = "FULL_PATCH"
     ai_mode: str = "AUTO_HYBRID"
@@ -367,9 +371,15 @@ class RepairRequest(BaseModel):
 class ApplySavedTranslationRequest(BaseModel):
     source_lang: str = "en"
     target_lang: str = "vi"
+    inject_mode: Optional[str] = None
     inject_slot: Optional[str] = None
     patch_fonts: bool = True
     force_offline_override: bool = False
+
+
+class HotApplyRequest(BaseModel):
+    inject_mode: Optional[str] = None
+    inject_slot: Optional[str] = None
 
 
 class UiThemeRequest(BaseModel):
@@ -420,6 +430,7 @@ class SakugaPackImportRequest(BaseModel):
     filename: str = "pack.sakugapack"
     content_b64: str
     auto_apply: bool = True
+    inject_mode: Optional[str] = None
     inject_slot: Optional[str] = None
 
 
@@ -429,6 +440,7 @@ class ExternalTranslationImportRequest(BaseModel):
     source_lang: Optional[str] = None
     target_lang: Optional[str] = None
     auto_apply: bool = True
+    inject_mode: Optional[str] = None
     inject_slot: Optional[str] = None
     patch_fonts: bool = True
     force_offline_override: bool = False
@@ -1174,6 +1186,49 @@ def _hydrate_saved_translation_flags(game: Dict[str, Any]) -> None:
     _enrich_game_skill_metadata(game)
 
 
+def _normalize_inject_mode(raw: Optional[str]) -> str:
+    return "secondary_slot" if str(raw or "").strip().lower() == "secondary_slot" else "direct_override"
+
+
+def _resolve_inject_mode_and_slot(
+    game: Dict[str, Any],
+    slots: List[Dict[str, Any]],
+    src_lang: str,
+    tgt_lang: str,
+    req_mode: Optional[str] = None,
+    req_slot: Optional[str] = None,
+) -> Tuple[str, List[Dict[str, Any]], str]:
+    """Resolve effective inject_mode ('direct_override' default vs 'secondary_slot'), ranked list, and target inject_slot."""
+    mode = _normalize_inject_mode(req_mode if req_mode is not None else game.get("inject_mode"))
+    ranked = rank_inject_slots(slots, src_lang, tgt_lang, inject_mode=mode)
+    slot_ids = {s["slot_id"] for s in slots}
+    if mode == "direct_override":
+        if src_lang in slot_ids:
+            chosen = src_lang
+        else:
+            chosen = ranked[0]["slot_id"] if ranked else src_lang
+        return mode, ranked, chosen
+
+    cand = (req_slot or game.get("inject_slot") or "").strip()
+    if cand and cand in slot_ids and (cand.lower() != src_lang.lower() or len(ranked) == 1):
+        return mode, ranked, cand
+    chosen = ranked[0]["slot_id"] if ranked else (cand or src_lang)
+    return mode, ranked, chosen
+
+
+def _backup_with_guard(
+    game_id: str,
+    game_dir: str | Path,
+    mod_files: List[str | Path],
+    created_files: List[str | Path],
+    require_backup: bool = True,
+) -> None:
+    """Persist differential backup cleanly before patching and verify backup archive on direct overrides."""
+    res = backup_mgr.backup_files(game_id, game_dir, mod_files, created_files)
+    if require_backup and not backup_mgr.has_backup(game_id, game_dir):
+        raise RuntimeError(f"Backup Guard: Không xác minh được bản sao lưu gốc trước khi ghi đè ({res}).")
+
+
 @app.get("/api/games")
 async def api_list_games():
     games = library_db.list_games()
@@ -1182,7 +1237,12 @@ async def api_list_games():
         _hydrate_saved_translation_flags(g)
         g["cover_url"] = await _resolve_cover_url(g)
         g["has_backup"] = backup_mgr.has_backup(gid, g.get("game_dir"))
-        g["ranked_slots"] = rank_inject_slots(g.get("detected_slots", []), g.get("source_lang", "en"), g.get("target_lang", "vi"))
+        mode, ranked, eff_slot = _resolve_inject_mode_and_slot(
+            g, g.get("detected_slots", []), g.get("source_lang", "en"), g.get("target_lang", "vi")
+        )
+        g["inject_mode"] = mode
+        g["inject_slot"] = eff_slot
+        g["ranked_slots"] = ranked
         g["job_running"] = _job_states.get(gid, {}).get("status") == "running"
         g["job_paused"] = qwen_engine.is_paused(gid)
     return {"games": games}
@@ -1201,8 +1261,12 @@ async def api_add_game(req: AddGameRequest):
 
     slots = profile.get("detected_slots", [])
     source_lang = _pick_default_source_lang(slots)
-    ranked = rank_inject_slots(slots, source_lang, "vi")
-    default_inject = ranked[0]["slot_id"] if ranked else source_lang
+    default_mode = "direct_override"
+    ranked = rank_inject_slots(slots, source_lang, "vi", inject_mode=default_mode)
+    default_inject = source_lang if any(s.get("slot_id") == source_lang for s in slots) else (
+        ranked[0]["slot_id"] if ranked else source_lang
+    )
+    ue_meta = profile.get("unreal_loc_meta")
 
     saved = library_db.upsert_game(
         {
@@ -1224,6 +1288,8 @@ async def api_add_game(req: AddGameRequest):
             "source_lang": source_lang,
             "target_lang": "vi",
             "inject_slot": default_inject,
+            "inject_mode": default_mode,
+            "unreal_loc_meta_json": json.dumps(ue_meta, ensure_ascii=False) if ue_meta else None,
             "aes_key": profile.get("aes_key") or None,
             "is_aes_encrypted": int(profile.get("is_aes_encrypted", 0) or 0),
             "is_iostore": int(profile.get("is_iostore", 0) or 0),
@@ -1231,7 +1297,12 @@ async def api_add_game(req: AddGameRequest):
         }
     )
     saved["cover_url"] = await _resolve_cover_url(saved)
-    saved["ranked_slots"] = ranked
+    saved_mode, saved_ranked, saved_slot = _resolve_inject_mode_and_slot(
+        saved, saved.get("detected_slots", []), saved.get("source_lang", source_lang), saved.get("target_lang", "vi")
+    )
+    saved["inject_mode"] = saved_mode
+    saved["inject_slot"] = saved_slot
+    saved["ranked_slots"] = saved_ranked
     saved["has_backup"] = backup_mgr.has_backup(saved["game_id"], saved["game_dir"])
     _hydrate_saved_translation_flags(saved)
     return {
@@ -1254,7 +1325,12 @@ async def api_get_game(game_id: str):
     game["cover_url"] = await _resolve_cover_url(game)
     game["has_backup"] = backup_mgr.has_backup(game_id, game.get("game_dir"))
     game["backup_info"] = backup_mgr.get_backup_info(game_id, game.get("game_dir"))
-    game["ranked_slots"] = rank_inject_slots(game.get("detected_slots", []), game.get("source_lang", "en"), game.get("target_lang", "vi"))
+    mode, ranked, eff_slot = _resolve_inject_mode_and_slot(
+        game, game.get("detected_slots", []), game.get("source_lang", "en"), game.get("target_lang", "vi")
+    )
+    game["inject_mode"] = mode
+    game["inject_slot"] = eff_slot
+    game["ranked_slots"] = ranked
     return {"game": game}
 
 
@@ -1352,21 +1428,23 @@ async def api_rank_slots(game_id: str, req: SlotRankRequest):
     game = library_db.get_game(game_id)
     if not game:
         raise HTTPException(status_code=404, detail="Game not found")
-    ranked = rank_inject_slots(game.get("detected_slots", []), req.source_lang, req.target_lang)
-    valid_ids = {s["slot_id"] for s in ranked}
-    cur_slot = (req.current_inject_slot or game.get("inject_slot") or "").strip()
-    if cur_slot and cur_slot in valid_ids and (cur_slot.lower() != req.source_lang.lower() or len(ranked) == 1):
-        chosen_slot = cur_slot
-    else:
-        chosen_slot = ranked[0]["slot_id"] if ranked else (cur_slot or req.source_lang)
+    mode, ranked, chosen_slot = _resolve_inject_mode_and_slot(
+        game,
+        game.get("detected_slots", []),
+        req.source_lang,
+        req.target_lang,
+        req_mode=req.inject_mode,
+        req_slot=req.current_inject_slot,
+    )
     if req.persist:
         library_db.update_fields(
             game_id,
             source_lang=req.source_lang,
             target_lang=req.target_lang,
+            inject_mode=mode,
             inject_slot=chosen_slot,
         )
-    return {"ranked_slots": ranked, "inject_slot": chosen_slot}
+    return {"ranked_slots": ranked, "inject_slot": chosen_slot, "inject_mode": mode}
 
 
 def _game_export_dir(game_id: str) -> Path:
@@ -1545,33 +1623,36 @@ async def _perform_game_scan(
             "estimates": estimates,
         }
 
-    ranked = rank_inject_slots(slots, src_lang, tgt_lang)
-    inject_slot = game.get("inject_slot") or (ranked[0]["slot_id"] if ranked else src_lang)
+    inject_mode, ranked, inject_slot = _resolve_inject_mode_and_slot(game, slots, src_lang, tgt_lang)
+    ue_meta = loc_report.get("unreal_loc_meta")
 
     is_aes_enc = 1 if (loc_report.get("is_aes_encrypted") or final_aes_key) else int(game.get("is_aes_encrypted") or 0)
     is_iostore = 1 if loc_report.get("is_iostore") else 0
     has_sig = 1 if loc_report.get("has_pak_signature") else 0
 
-    updated = library_db.update_fields(
-        game_id,
-        engine=loc_report.get("engine", game["engine"]),
-        method=loc_report.get("method", game["method"]),
-        anticheat_status=ac_report["risk_level"],
-        anticheat_vendors=ac_report["detected_ac"],
-        anticheat_files=ac_report["matched_files"],
-        detected_slots_json=slots,
-        source_lang=src_lang,
-        target_lang=tgt_lang,
-        inject_slot=inject_slot,
-        scope=scope,
-        aes_key=final_aes_key or None,
-        is_aes_encrypted=is_aes_enc,
-        is_iostore=is_iostore,
-        has_pak_signature=has_sig,
-        total_strings=extract_stats["unique_count"],
-        translated_strings=extract_stats.get("done", 0),
-        progress_pct=extract_stats.get("progress_pct", 0.0),
-    )
+    update_kw: Dict[str, Any] = {
+        "engine": loc_report.get("engine", game["engine"]),
+        "method": loc_report.get("method", game["method"]),
+        "anticheat_status": ac_report["risk_level"],
+        "anticheat_vendors": ac_report["detected_ac"],
+        "anticheat_files": ac_report["matched_files"],
+        "detected_slots_json": slots,
+        "source_lang": src_lang,
+        "target_lang": tgt_lang,
+        "inject_mode": inject_mode,
+        "inject_slot": inject_slot,
+        "scope": scope,
+        "aes_key": final_aes_key or None,
+        "is_aes_encrypted": is_aes_enc,
+        "is_iostore": is_iostore,
+        "has_pak_signature": has_sig,
+        "total_strings": extract_stats["unique_count"],
+        "translated_strings": extract_stats.get("done", 0),
+        "progress_pct": extract_stats.get("progress_pct", 0.0),
+    }
+    if ue_meta:
+        update_kw["unreal_loc_meta_json"] = ue_meta
+    updated = library_db.update_fields(game_id, **update_kw)
     _hydrate_saved_translation_flags(updated)
     updated["ranked_slots"] = ranked
     updated["has_backup"] = backup_mgr.has_backup(game_id, game_dir)
@@ -1718,6 +1799,22 @@ async def api_open_game_binaries(game_id: str):
     return {"ok": True, "path": str(target_dir), "selected": False}
 
 
+@app.post("/api/games/{game_id}/open-paks")
+async def api_open_game_paks(game_id: str):
+    game = library_db.get_game(game_id)
+    if not game:
+        raise HTTPException(status_code=404, detail="Game not found")
+    info = await asyncio.to_thread(inspect_unreal_paks, game["game_dir"])
+    paks_dir = Path(info.get("paks_dir") or game["game_dir"])
+    mods_dir = paks_dir / "~mods"
+    target = mods_dir if (mods_dir.exists() and mods_dir.is_dir() and any(mods_dir.glob("*_P.pak"))) else paks_dir
+    if not target.exists():
+        target = Path(game["game_dir"])
+    if os.name == "nt":
+        os.startfile(str(target))
+    return {"ok": True, "path": str(target)}
+
+
 @app.post("/api/games/{game_id}/launch")
 async def api_launch_game(game_id: str):
     game = library_db.get_game(game_id)
@@ -1740,6 +1837,13 @@ async def api_restore_game(game_id: str):
     if not game:
         raise HTTPException(status_code=404, detail="Game not found")
     res = await asyncio.to_thread(backup_mgr.restore_original, game_id, game["game_dir"])
+    removed_paks = await asyncio.to_thread(cleanup_old_sakuga_mod_paks, game["game_dir"])
+    if removed_paks:
+        res["removed_count"] = int(res.get("removed_count", 0)) + len(removed_paks)
+        res.setdefault("removed_files", []).extend(removed_paks)
+        if not res.get("ok") and not backup_mgr.has_backup(game_id, game["game_dir"]):
+            res["ok"] = True
+            res.pop("error", None)
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=res.get("error", "Không thể khôi phục bản gốc."))
     library_db.update_fields(game_id, is_patched=0)
@@ -1917,9 +2021,17 @@ async def api_repair_game(game_id: str, req: RepairRequest = RepairRequest()):
         slot_map = {s["slot_id"]: s for s in slots}
         write_res: Dict[str, Any] = {"ok": False, "updated": 0, "catalog_synced": False}
         syntax_errors: List[str] = []
+        inject_mode = _normalize_inject_mode(game.get("inject_mode"))
+        ue_meta = game.get("unreal_loc_meta")
 
         def _do_backup(mod_files, created_files):
-            backup_mgr.backup_files(game_id, game["game_dir"], mod_files, created_files)
+            _backup_with_guard(
+                game_id,
+                game["game_dir"],
+                mod_files,
+                created_files,
+                require_backup=(inject_mode == "direct_override" and bool(mod_files)),
+            )
 
         if src in slot_map and inject_slot in slot_map:
             emit_sse(
@@ -1952,6 +2064,8 @@ async def api_repair_game(game_id: str, req: RepairRequest = RepairRequest()):
                     _do_backup,
                     tgt,
                     src,
+                    inject_mode,
+                    ue_meta,
                 )
 
             # Syntax check external target files (.json/.xml)
@@ -2008,6 +2122,7 @@ async def api_repair_game(game_id: str, req: RepairRequest = RepairRequest()):
             {
                 "game_id": game_id,
                 "progress": prog,
+                "pack_verification": write_res.get("pack_verification"),
                 "tokens_done": int(qa_res.get("tokens_done", 0) or 0),
                 "telemetry": await asyncio.to_thread(qwen_engine.get_telemetry),
             },
@@ -2066,7 +2181,15 @@ async def api_translate_start(req: StartTranslateRequest):
 
     slots = game.get("detected_slots", [])
     slot_map = {s["slot_id"]: s for s in slots}
-    if req.source_lang not in slot_map or req.inject_slot not in slot_map:
+    eff_mode, _ranked, eff_inject_slot = _resolve_inject_mode_and_slot(
+        game,
+        slots,
+        req.source_lang,
+        req.target_lang,
+        req_mode=req.inject_mode,
+        req_slot=req.inject_slot,
+    )
+    if req.source_lang not in slot_map or eff_inject_slot not in slot_map:
         raise HTTPException(status_code=400, detail="Slot ngôn ngữ nguồn hoặc slot đích không hợp lệ. Hãy quét lại game.")
     if not is_qwen_supported_lang(req.source_lang):
         raise HTTPException(
@@ -2092,7 +2215,8 @@ async def api_translate_start(req: StartTranslateRequest):
         req.game_id,
         source_lang=req.source_lang,
         target_lang=req.target_lang,
-        inject_slot=req.inject_slot,
+        inject_mode=eff_mode,
+        inject_slot=eff_inject_slot,
         scope=req.scope,
         preset_level=(req.preset_level or "CUSTOM"),
         ai_mode=req.ai_mode,
@@ -2111,7 +2235,8 @@ async def api_translate_start(req: StartTranslateRequest):
             "mode": "TRANSLATE",
             "source_lang": req.source_lang,
             "target_lang": req.target_lang,
-            "inject_slot": req.inject_slot,
+            "inject_mode": eff_mode,
+            "inject_slot": eff_inject_slot,
             "scope": req.scope,
             "ai_mode": req.ai_mode,
             "patch_fonts": bool(req.patch_fonts),
@@ -2164,18 +2289,28 @@ async def api_translate_start(req: StartTranslateRequest):
             all_tr = cache_db.get_all_translations(req.source_lang, req.target_lang)
 
             def _do_backup(mod_files, created_files):
-                backup_mgr.backup_files(req.game_id, game["game_dir"], mod_files, created_files)
+                _backup_with_guard(
+                    req.game_id,
+                    game["game_dir"],
+                    mod_files,
+                    created_files,
+                    require_backup=(eff_mode == "direct_override" and bool(mod_files)),
+                )
 
             write_res = await asyncio.to_thread(
                 apply_slot_translations,
                 game["game_dir"],
                 entries,
                 all_tr,
-                slot_map[req.inject_slot],
+                slot_map[eff_inject_slot],
                 _do_backup,
                 req.target_lang,
                 req.source_lang,
+                eff_mode,
+                fresh_game.get("unreal_loc_meta"),
             )
+            if not write_res.get("ok"):
+                raise RuntimeError(write_res.get("error") or "Đóng gói/ghi bản dịch thất bại.")
 
             font_res = {"applied": False}
             if req.patch_fonts:
@@ -2183,7 +2318,7 @@ async def api_translate_start(req: StartTranslateRequest):
                     font_patcher.apply_font_patch,
                     game["game_dir"],
                     game["engine"],
-                    req.inject_slot,
+                    eff_inject_slot,
                     _do_backup,
                 )
             if write_res.get("ok"):
@@ -2214,6 +2349,7 @@ async def api_translate_start(req: StartTranslateRequest):
                     "game_id": req.game_id,
                     "progress": prog,
                     "write_result": write_res,
+                    "pack_verification": write_res.get("pack_verification"),
                     "font_result": font_res,
                     "applied_skill_signature": resolved_sig,
                     "backup_info": backup_mgr.get_backup_info(req.game_id, game["game_dir"]),
@@ -2470,6 +2606,7 @@ async def api_import_external_translation(game_id: str, req: ExternalTranslation
                 game,
                 source_lang=eff_src,
                 target_lang=eff_tgt,
+                inject_mode_override=req.inject_mode,
                 inject_slot_override=req.inject_slot,
                 patch_fonts=req.patch_fonts,
                 force_offline_override=req.force_offline_override,
@@ -2504,13 +2641,18 @@ async def api_import_external_translation(game_id: str, req: ExternalTranslation
         _hydrate_saved_translation_flags(updated)
 
     ext_info = await asyncio.to_thread(_get_or_sync_external_source_info, game_id, updated, cache_db, eff_src, eff_tgt)
-    emit_sse("saved_translation_applied", {"game_id": game_id, "source_lang": eff_src, "target_lang": eff_tgt})
+    pack_ver = write_res.get("pack_verification") if isinstance(write_res, dict) else None
+    emit_sse(
+        "saved_translation_applied",
+        {"game_id": game_id, "source_lang": eff_src, "target_lang": eff_tgt, "pack_verification": pack_ver},
+    )
     return {
         "ok": True,
         **imp,
         "applied_blocked_anticheat": applied_blocked_anticheat,
         "progress": prog,
         "write_result": write_res,
+        "pack_verification": pack_ver,
         "saved_translations": cache_db.list_saved_translations(),
         "external_source": ext_info,
         "game": updated,
@@ -2553,10 +2695,14 @@ async def api_apply_saved_translation(game_id: str, req: ApplySavedTranslationRe
     if req.source_lang not in slot_map:
         raise HTTPException(status_code=400, detail=f"Không tìm thấy slot nguồn [{req.source_lang}] trong thư mục game.")
 
-    ranked = rank_inject_slots(slots, req.source_lang, req.target_lang)
-    inject_slot = req.inject_slot or game.get("inject_slot") or (ranked[0]["slot_id"] if ranked else req.source_lang)
-    if inject_slot not in slot_map:
-        inject_slot = ranked[0]["slot_id"] if ranked else req.source_lang
+    inject_mode, ranked, inject_slot = _resolve_inject_mode_and_slot(
+        game,
+        slots,
+        req.source_lang,
+        req.target_lang,
+        req_mode=req.inject_mode,
+        req_slot=req.inject_slot,
+    )
 
     extracted = await asyncio.to_thread(
         backup_mgr.extract_entries_preferring_backup,
@@ -2570,7 +2716,13 @@ async def api_apply_saved_translation(game_id: str, req: ApplySavedTranslationRe
     entries = extracted["entries"]
 
     def _do_backup(mod_files, created_files):
-        backup_mgr.backup_files(game_id, game["game_dir"], mod_files, created_files)
+        _backup_with_guard(
+            game_id,
+            game["game_dir"],
+            mod_files,
+            created_files,
+            require_backup=(inject_mode == "direct_override" and bool(mod_files)),
+        )
 
     write_res = await asyncio.to_thread(
         apply_slot_translations,
@@ -2581,7 +2733,11 @@ async def api_apply_saved_translation(game_id: str, req: ApplySavedTranslationRe
         _do_backup,
         req.target_lang,
         req.source_lang,
+        inject_mode,
+        game.get("unreal_loc_meta"),
     )
+    if not write_res.get("ok"):
+        raise HTTPException(status_code=500, detail=write_res.get("error") or "Không thể đóng gói hoặc ghi bản dịch vào game.")
 
     font_res = {"applied": False}
     if req.patch_fonts:
@@ -2600,6 +2756,7 @@ async def api_apply_saved_translation(game_id: str, req: ApplySavedTranslationRe
         game_id,
         source_lang=req.source_lang,
         target_lang=req.target_lang,
+        inject_mode=inject_mode,
         inject_slot=inject_slot,
         total_strings=prog["total"],
         translated_strings=prog["done"],
@@ -2617,9 +2774,11 @@ async def api_apply_saved_translation(game_id: str, req: ApplySavedTranslationRe
             "game_id": game_id,
             "source_lang": req.source_lang,
             "target_lang": req.target_lang,
+            "inject_mode": inject_mode,
             "inject_slot": inject_slot,
             "progress": prog,
             "write_result": write_res,
+            "pack_verification": write_res.get("pack_verification"),
         },
     )
     return {
@@ -2627,6 +2786,7 @@ async def api_apply_saved_translation(game_id: str, req: ApplySavedTranslationRe
         "game": updated,
         "progress": prog,
         "write_result": write_res,
+        "pack_verification": write_res.get("pack_verification"),
         "font_result": font_res,
         "saved_translations": cache_db.list_saved_translations(),
     }
@@ -2684,6 +2844,7 @@ async def _hot_apply_cached_game(
     game: Dict[str, Any],
     source_lang: Optional[str] = None,
     target_lang: Optional[str] = None,
+    inject_mode_override: Optional[str] = None,
     inject_slot_override: Optional[str] = None,
     patch_fonts: bool = True,
     force_offline_override: bool = False,
@@ -2711,10 +2872,14 @@ async def _hot_apply_cached_game(
         loc_report = await asyncio.to_thread(scan_game_languages, game["game_dir"], game.get("aes_key") or "")
         slots = loc_report.get("slots", [])
     slot_map = {s["slot_id"]: s for s in slots}
-    ranked = rank_inject_slots(slots, src, tgt)
-    inject_slot = inject_slot_override or game.get("inject_slot") or (ranked[0]["slot_id"] if ranked else src)
-    if inject_slot not in slot_map:
-        inject_slot = ranked[0]["slot_id"] if ranked else src
+    inject_mode, ranked, inject_slot = _resolve_inject_mode_and_slot(
+        game,
+        slots,
+        src,
+        tgt,
+        req_mode=inject_mode_override,
+        req_slot=inject_slot_override,
+    )
 
     if src not in slot_map or inject_slot not in slot_map:
         raise HTTPException(status_code=400, detail=f"Không tìm thấy slot [{src}] / [{inject_slot}] trong thư mục game.")
@@ -2736,7 +2901,13 @@ async def _hot_apply_cached_game(
     entries = extracted["entries"]
 
     def _do_backup(mod_files, created_files):
-        backup_mgr.backup_files(game_id, game["game_dir"], mod_files, created_files)
+        _backup_with_guard(
+            game_id,
+            game["game_dir"],
+            mod_files,
+            created_files,
+            require_backup=(inject_mode == "direct_override" and bool(mod_files)),
+        )
 
     write_res = await asyncio.to_thread(
         apply_slot_translations,
@@ -2747,7 +2918,12 @@ async def _hot_apply_cached_game(
         _do_backup,
         tgt,
         src,
+        inject_mode,
+        game.get("unreal_loc_meta"),
     )
+    if not write_res.get("ok"):
+        raise HTTPException(status_code=500, detail=write_res.get("error") or "Không thể đóng gói hoặc ghi bản dịch vào game.")
+
     font_res = {"applied": False}
     if patch_fonts:
         font_res = await asyncio.to_thread(
@@ -2765,6 +2941,7 @@ async def _hot_apply_cached_game(
         game_id,
         source_lang=src,
         target_lang=tgt,
+        inject_mode=inject_mode,
         inject_slot=inject_slot,
         total_strings=prog["total"],
         translated_strings=prog["done"],
@@ -2779,6 +2956,7 @@ async def _hot_apply_cached_game(
     return {
         "ok": bool(write_res.get("ok")),
         "write_result": write_res,
+        "pack_verification": write_res.get("pack_verification"),
         "font_result": font_res,
         "progress": prog,
         "game": updated,
@@ -2836,11 +3014,16 @@ async def api_bulk_replace_strings(game_id: str, req: BulkReplaceRequest):
 
 
 @app.post("/api/games/{game_id}/hot-apply")
-async def api_hot_apply_game(game_id: str):
+async def api_hot_apply_game(game_id: str, req: Optional[HotApplyRequest] = Body(default=None)):
     game = library_db.get_game(game_id)
     if not game:
         raise HTTPException(status_code=404, detail="Game not found")
-    res = await _hot_apply_cached_game(game_id, game)
+    res = await _hot_apply_cached_game(
+        game_id,
+        game,
+        inject_mode_override=(req.inject_mode if req else None),
+        inject_slot_override=(req.inject_slot if req else None),
+    )
     emit_sse("saved_translation_applied", {"game_id": game_id, **res})
     return res
 
@@ -2931,6 +3114,7 @@ async def api_import_sakugapack(game_id: str, req: SakugaPackImportRequest):
             game,
             source_lang=src,
             target_lang=tgt,
+            inject_mode_override=req.inject_mode,
             inject_slot_override=req.inject_slot,
         )
         write_res = applied["write_result"]
@@ -2948,12 +3132,14 @@ async def api_import_sakugapack(game_id: str, req: SakugaPackImportRequest):
         )
         _hydrate_saved_translation_flags(updated)
 
-    emit_sse("saved_translation_applied", {"game_id": game_id, "source_lang": src, "target_lang": tgt})
+    pack_ver = write_res.get("pack_verification") if isinstance(write_res, dict) else None
+    emit_sse("saved_translation_applied", {"game_id": game_id, "source_lang": src, "target_lang": tgt, "pack_verification": pack_ver})
     return {
         "ok": True,
         **imp,
         "progress": prog,
         "write_result": write_res,
+        "pack_verification": pack_ver,
         "saved_translations": cache_db.list_saved_translations(),
         "game": updated,
     }
@@ -2988,10 +3174,8 @@ async def api_delta_update_game(game_id: str):
     loc_report = await asyncio.to_thread(scan_game_languages, game["game_dir"], game.get("aes_key") or "")
     slots = loc_report.get("slots", []) or game.get("detected_slots", [])
     slot_map = {s["slot_id"]: s for s in slots}
-    ranked = rank_inject_slots(slots, src, tgt)
-    inject_slot = game.get("inject_slot") or (ranked[0]["slot_id"] if ranked else src)
-    if inject_slot not in slot_map:
-        inject_slot = ranked[0]["slot_id"] if ranked else src
+    inject_mode, ranked, inject_slot = _resolve_inject_mode_and_slot(game, slots, src, tgt)
+    ue_meta = loc_report.get("unreal_loc_meta") or game.get("unreal_loc_meta")
 
     cache_db = GameCacheDB(game_id, APP_DIR / "cache")
     write_res: Dict[str, Any] = {"ok": False, "updated": 0}
@@ -3010,7 +3194,13 @@ async def api_delta_update_game(game_id: str):
         all_tr = cache_db.get_all_translations(src, tgt)
 
         def _do_backup(mod_files, created_files):
-            backup_mgr.backup_files(game_id, game["game_dir"], mod_files, created_files)
+            _backup_with_guard(
+                game_id,
+                game["game_dir"],
+                mod_files,
+                created_files,
+                require_backup=(inject_mode == "direct_override" and bool(mod_files)),
+            )
 
         if all_tr and entries:
             write_res = await asyncio.to_thread(
@@ -3022,19 +3212,25 @@ async def api_delta_update_game(game_id: str):
                 _do_backup,
                 tgt,
                 src,
+                inject_mode,
+                ue_meta,
             )
             if write_res.get("ok"):
                 await asyncio.to_thread(backup_mgr.record_patched_state, game_id, game["game_dir"])
 
     prog = cache_db.get_progress(src, tgt)
-    updated = library_db.update_fields(
-        game_id,
-        detected_slots_json=json.dumps(slots, ensure_ascii=False),
-        total_strings=prog["total"],
-        translated_strings=prog["done"],
-        progress_pct=prog["pct"],
-        is_patched=1 if write_res.get("ok") else game.get("is_patched", 0),
-    )
+    update_kw: Dict[str, Any] = {
+        "detected_slots_json": json.dumps(slots, ensure_ascii=False),
+        "inject_mode": inject_mode,
+        "inject_slot": inject_slot,
+        "total_strings": prog["total"],
+        "translated_strings": prog["done"],
+        "progress_pct": prog["pct"],
+        "is_patched": 1 if write_res.get("ok") else game.get("is_patched", 0),
+    }
+    if ue_meta:
+        update_kw["unreal_loc_meta_json"] = ue_meta
+    updated = library_db.update_fields(game_id, **update_kw)
     updated["ranked_slots"] = ranked
     updated["has_backup"] = backup_mgr.has_backup(game_id, game["game_dir"])
     updated["backup_info"] = backup_mgr.get_backup_info(game_id, game["game_dir"])
@@ -3047,6 +3243,7 @@ async def api_delta_update_game(game_id: str):
         "done": prog["done"],
         "pending_new": max(0, int(prog["total"]) - int(prog["done"])),
         "write_result": write_res,
+        "pack_verification": write_res.get("pack_verification"),
         "game": updated,
     }
 

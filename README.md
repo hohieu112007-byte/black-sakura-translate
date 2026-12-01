@@ -1,11 +1,11 @@
 # Black Sakura Translate
 
-[![Tải App Windows (Latest Release)](https://img.shields.io/badge/TẢI_APP_NGAY-Release_v1.0.3_(Windows)-ff5fa8?style=for-the-badge&logo=github)](https://github.com/hohieu112007-byte/black-sakura-translate/releases/latest)
+[![Tải App Windows (Latest Release)](https://img.shields.io/badge/TẢI_APP_NGAY-Release_v1.0.4_(Windows)-ff5fa8?style=for-the-badge&logo=github)](https://github.com/hohieu112007-byte/black-sakura-translate/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](LICENSE)
 
 **Black Sakura Translate** là ứng dụng Việt hóa / đa ngôn ngữ hóa game PC **hoàn toàn miễn phí, chạy 100% AI cục bộ (Local AI qua Ollama)** với giao diện phong cách **Steam Desktop** hiện đại. Không cần API trả phí, không gửi dữ liệu ra máy chủ ngoài, bảo vệ file game gốc bằng hệ thống an toàn 6 lớp.
 
-> **👉 Tải nhanh cho người dùng (không cần biết code):** Bấm nút **[TẢI APP NGAY (Release v1.0.3)](https://github.com/hohieu112007-byte/black-sakura-translate/releases/latest)** hoặc nhìn cột **Releases** bên phải trang GitHub -> tải **`Black-Sakura-Translate-v1.0.3-Windows-Standalone.zip`**, giải nén và nháy đúp **`BlackSakuraTranslate.exe`**!
+> **👉 Tải nhanh cho người dùng (không cần biết code):** Bấm nút **[TẢI APP NGAY (Release v1.0.4)](https://github.com/hohieu112007-byte/black-sakura-translate/releases/latest)** hoặc nhìn cột **Releases** bên phải trang GitHub -> tải **`Black-Sakura-Translate-v1.0.4-Windows-Standalone.zip`**, giải nén và nháy đúp **`BlackSakuraTranslate.exe`**!
 
 ---
 
@@ -35,11 +35,12 @@
 
 ## Tính năng nổi bật
 
-- **100% AI Local (Ollama) & Tự tối ưu phần cứng:** Tự chỉnh luồng/VRAM theo GPU; hỗ trợ **Dual-Model** (model nhẹ quét UI, model chính dịch thoại) và **Quiet Mode** (giảm nóng laptop & bảo vệ tai nghe USB).
-- **Hỗ trợ đa Engine:** Unity (Mono/IL2CPP, Addressables `catalog.bin/.json`, tự đổi nhãn *Tiếng Việt*), Unreal Engine (`.locres`, `.pak`), Ren'Py (`.rpy`, `.rpa`), JSON, CSV, PO, YAML, XML, TXT.
+- **100% AI Local (Ollama), Low-RAM & Dynamic VRAM Guard:** Tự chỉnh luồng/VRAM theo GPU; bật mặc định `Low-RAM Mode (OLLAMA_NO_MMAP=1)` + `DynamicVramGuard` tự hạ luồng nếu tràn VRAM; hỗ trợ **Dual-Model** và **Quiet Mode**.
+- **Ghi đè trực tiếp mặc định (Direct-Override):** Vào game là hiện Tiếng Việt ngay (không bắt chọn slot phụ trong Settings), vẫn giữ sao lưu SHA-256 gốc ngoài thư mục game và tùy chọn nâng cao bơm slot phụ (`pl`, `fr`, `es`...) khi muốn giữ song ngữ.
+- **Hỗ trợ đa Engine:** **Unity** (Mono/IL2CPP, StringTable, I2, TextAsset, Addressables `catalog.bin/.json`), **Unreal Engine 4/5** (giải mã AES 3 tầng + UE5 IoStore `.utoc`/`.ucas` qua `retoc`, `.sig` Guard, tự nhân bản đa mã vùng `en`/`en-US`/`en-GB`/`vi`/`vi-VN`, khóa Mount Point `../../../` & tự kiểm định `repak list`), **Ren'Py** (`.rpy` cả game 1 ngôn ngữ lẫn `.rpa` override sạch không phá archive), **RPG Maker MV/MZ** (lọc JSON an toàn không hỏng sprite/BGM/plugin), **Godot** (`.csv`/`.po`), JSON/CSV/PO/YAML/XML (cả element text & attribute)/INI/Properties.
+- **Xuất file gốc & Nhập bản dịch AI ngoài:** Tự xuất sẵn file tiếng Anh gốc khi quét game và hỗ trợ nhập lại bản dịch (`.json`/`.txt`) từ AI ngoài để ghi nóng trong 1 click.
 - **Kho Skill 2 Lớp & Suy luận Pha 0:** 17 Skill dựng sẵn (Cầu ngôn ngữ + Văn phong), tự lập Từ điển Thuật ngữ, chống trùng lặp + Global TM 0ms.
-- **Live Editor & Ghi nóng:** Tìm kiếm toàn DB, lọc theo loại câu, thay thế hàng loạt bảo vệ thẻ code và ghi thẳng vào game trong vài giây.
-- **Chia sẻ `.sakugapack` & Delta Update:** Xuất/nhập bản dịch 1-Click; tự giữ bản dịch cũ và chỉ dịch câu mới khi Steam cập nhật game.
+- **Live Editor, `.sakugapack` & Delta Update:** Tìm kiếm toàn DB, lọc theo loại câu, thay thế hàng loạt bảo vệ thẻ code; xuất/nhập bản dịch 1-Click và giữ nguyên câu đã sửa khi game Steam cập nhật.
 - **An toàn 6 Lớp & Giao diện song ngữ `VI / EN`:** Chặn game online có Anti-Cheat, sao lưu gốc SHA-256 khôi phục 1-Click, Tag Firewall, vá Font Unicode, chạy ngầm khay hệ thống.
 
 ---
@@ -59,13 +60,13 @@
 
 1. **Quét Anti-Cheat & Sao lưu gốc:** Tự chặn các game Online có hệ thống chống gian lận (*EasyAntiCheat, BattlEye, Vanguard...*) để bảo vệ tài khoản; sao lưu file ngôn ngữ gốc kèm mã kiểm tra **SHA-256**.
 2. **Nhận diện Engine & Bóc tách chuỗi (< 1 giây):**
-   - Hỗ trợ **Unity** (Mono/IL2CPP, StringTable & Addressables `catalog.bin/.json`), **Unreal Engine** (`.locres`, `.pak`), **Ren'Py** (`.rpy`, `.rpa`), **RPG Maker** (`data/` / `www/data/`) và các định dạng text phổ biến (`.json`, `.csv`, `.tsv`, `.po/.pot`, `.xml`, `.yaml/.yml`, `.ini`, `.txt`).
+   - Hỗ trợ **Unity** (Mono/IL2CPP, StringTable, I2, TextAsset, Addressables `catalog.bin/.json`), **Unreal Engine 4/5** (`.locres`, `.pak`, `.utoc`/`.ucas` IoStore + AES + `.sig`), **Ren'Py** (`.rpy`, `.rpa`), **RPG Maker MV/MZ** (`data/` / `www/data/` lọc an toàn), **Godot** (`.csv`/`.po`) và các định dạng text phổ biến (`.json`, `.csv`, `.tsv`, `.po/.pot`, `.xml`, `.yaml/.yml`, `.ini`, `.properties`, `.cfg`, `.txt`).
    - Tự động phân loại từng dòng thành **UI / Menu ngắn**, **Cốt truyện / Hội thoại** và bỏ qua biến hệ thống, đường dẫn code.
 3. **Dịch theo ngữ cảnh (Pha 0 + Tag Firewall + Global TM):**
    - Câu trùng khớp 100% được lấy ngay từ **Global TM (0ms)**; các mẫu lặp cấu trúc được gộp dịch một lần.
    - **Pha 0** đọc thông tin game để tự tạo *Style Card* & *Từ điển Thuật ngữ* giúp đồng nhất đại từ xưng hô (Tôi/Ta, Anh/Em, Huynh/Đệ...).
    - **Tag Firewall** khóa nguyên vẹn biến lập trình (`{0}`, `%s`, `<color=...>`, `[tag]`, `\n`) tránh văng game.
-4. **Chèn theo Slot phụ (Piggyback) & Vá Font:** Ưu tiên ghi đè vào một slot ngôn ngữ phụ ít dùng (như `fr`, `pt-BR`, `es`...) để bạn giữ nguyên Tiếng Anh gốc trong game, tự đổi nhãn hiển thị thành *Tiếng Việt* (Unity) và tự vá font Unicode nếu game thiếu dấu tiếng Việt.
+4. **Ghi đè trực tiếp mặc định & Vá Font:** Mặc định ghi đè trực tiếp lên ngôn ngữ gốc đang chạy (và nhân bản đa mã vùng `en`, `en-US`, `en-GB`, `vi`, `vi-VN` với Unreal + khóa Mount Point `../../../` & tự kiểm tra `repak list`) để vào game là Tiếng Việt ngay; tự vá font Unicode nếu game thiếu dấu tiếng Việt. Tùy chọn nâng cao vẫn cho phép bơm vào slot phụ (`pl`, `fr`, `es`...).
 5. **Tự kiểm lỗi QA sau khi dịch:** Tự rà soát các dòng còn sót chữ gốc/CJK, lỗi mã hóa hoặc thiếu tag để bạn bấm **Fix Lỗi** sửa lại chỉ bằng một click.
 
 ---
@@ -100,12 +101,12 @@
 ## Cài đặt & Khởi chạy nhanh
 
 ### Cách 1: Tải bản Độc lập `.EXE` (Không cần cài Python — Khuyên dùng!)
-1. Mở trang **[Releases mới nhất](https://github.com/hohieu112007-byte/black-sakura-translate/releases/latest)** và tải file **`Black-Sakura-Translate-v1.0.3-Windows-Standalone.zip`**.
+1. Mở trang **[Releases mới nhất](https://github.com/hohieu112007-byte/black-sakura-translate/releases/latest)** và tải file **`Black-Sakura-Translate-v1.0.4-Windows-Standalone.zip`**.
 2. Giải nén ra bất kỳ thư mục nào và nháy đúp **`BlackSakuraTranslate.exe`**.
 3. Cài **[Ollama](https://ollama.com/download)** (nếu máy chưa có) — khi Ollama đã cài, app sẽ **tự bật ngầm máy chủ Ollama** và tự kết nối mà bạn không cần mở Ollama thủ công; nếu chưa có model, bấm **⬇ Tải ngay `qwen3.5:4b`** ngay trong app.
 
 ### Cách 2: Chạy bản Portable / Mã nguồn (Nếu máy có Python 3.10+)
-1. Tải **`Black-Sakura-Translate-v1.0.3-Source.zip`** tại mục Releases (hoặc `git clone` bên dưới) rồi giải nén.
+1. Tải **`Black-Sakura-Translate-v1.0.4-Source.zip`** tại mục Releases (hoặc `git clone` bên dưới) rồi giải nén.
 2. Nháy đúp **`Start_Black_Sakura_Translate.bat`** — script tự cài các thư viện trong `requirements.txt` nếu thiếu và mở ứng dụng.
 
 ### Cách 3: Chạy bằng dòng lệnh (CLI cho Developer)
@@ -126,7 +127,7 @@ python app.py
   python app.py --port 8765
   ```
 
-> **Lưu ý lần chạy đầu:** Ứng dụng sẽ tự động tạo các thư mục làm việc (`backups/`, `cache/`, `covers/`, `tools/`) và tải các công cụ mã nguồn mở cần thiết (`repak`, `UnrealLocres`, `rpatool.py`, font Unicode `NotoSans` / `BeVietnamPro`) từ GitHub Releases về thư mục `tools/`.
+> **Lưu ý lần chạy đầu:** Ứng dụng sẽ tự động tạo các thư mục làm việc (`backups/`, `cache/`, `covers/`, `exports/`, `tools/`) và tải các công cụ mã nguồn mở cần thiết (`repak`, `retoc`, `UnrealLocres`, `AESDumpster`, `rpatool.py`, font Unicode `NotoSans` / `BeVietnamPro`) từ GitHub Releases về thư mục `tools/`.
 
 ---
 
