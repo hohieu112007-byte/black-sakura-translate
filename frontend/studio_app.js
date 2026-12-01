@@ -200,10 +200,11 @@ function applyUiLanguage(langCode, elForBurst = null, persistToServer = false) {
   }
   updateStartButtonState();
   syncDualModelUI();
-  if ($("activePresetBadge") && typeof window.tUI === "function") {
-    $("activePresetBadge").textContent = window.tUI(`preset_badge_${state.preset || "BALANCED"}`);
+  if (typeof window.tUI === "function") {
+    setSyncedPresetBadge(window.tUI(`preset_badge_${state.preset || "BALANCED"}`));
   }
   if (selectedGame()) renderSelectedGamePage();
+  else renderSlotGrids();
   if (state.view === "tools") renderSkillsCatalog();
   renderAppUpdateUI();
 
@@ -1164,8 +1165,9 @@ async function renderSelectedGamePage() {
     for (const s of srcSlots) {
       const opt = document.createElement("option");
       opt.value = s.slot_id;
-      const baseLabel = s.label || getLangDisplayLabel(s.slot_id);
-      opt.textContent = `${baseLabel} (${s.slot_id}) • ${countFmt(s.count)} ${lineUnit}`;
+      const rawLabel = String(s.label || getLangDisplayLabel(s.slot_id) || s.slot_id);
+      const compactLabel = rawLabel.replace(/\s*\([^)]+\)\s*$/, "").trim() || rawLabel;
+      opt.textContent = `${compactLabel} (${s.slot_id}) • ${countFmt(s.count)} ${lineUnit}`;
       srcSel.appendChild(opt);
     }
   }
@@ -1476,15 +1478,20 @@ function renderSlotGrids() {
   if (!isSecondary) {
     if (activeItem) state.injectSlot = activeItem.slot_id;
     $("activeSlotSummary").textContent = isEn
-      ? "🎯 Inject Mode: Direct Vietnamese on launch (Override default slot • 1-Click restore)"
-      : "🎯 Chế độ nạp: Vào game là Tiếng Việt ngay (Ghi đè slot mặc định • 1 chạm khôi phục bản gốc)";
+      ? "🎯 Direct Vietnamese on launch"
+      : "🎯 Vào game là Tiếng Việt ngay";
     if (badgeEl) {
-      badgeEl.className = "slot-badge rec hidden";
-      badgeEl.textContent = "★ MẶC ĐỊNH";
+      badgeEl.className = "slot-badge rec";
+      badgeEl.textContent = isEn ? "★ DIRECT" : "★ MẶC ĐỊNH";
     }
     if (hintEl) {
-      hintEl.textContent = "";
-      hintEl.title = "";
+      hintEl.classList.remove("hidden");
+      hintEl.textContent = isEn
+        ? "• Override default & 1-Click restore"
+        : "• Ghi đè slot gốc & 1 chạm khôi phục";
+      hintEl.title = isEn
+        ? "Overrides original running language directly with 1-Click backup restore."
+        : "Ghi đè trực tiếp slot đang chạy & sao lưu nguyên bản 1 chạm khôi phục.";
     }
     if ($("slotGuideBox")) {
       $("slotGuideBox").textContent = isEn
@@ -1497,12 +1504,12 @@ function renderSlotGrids() {
       ? `🎯 Secondary Slot: ${activeItem.display_name || activeItem.slot_id} (${activeItem.slot_id})`
       : `🎯 Slot phụ: ${activeItem.display_name || activeItem.slot_id} (${activeItem.slot_id})`;
     if (badgeEl) {
-      badgeEl.classList.remove("hidden");
       badgeEl.className = `slot-badge ${activeItem.recommended ? "rec" : "norm"}`;
       badgeEl.textContent = activeItem.badge || (activeItem.recommended ? "★ ĐỀ XUẤT" : "SLOT");
     }
     const guideText = String(activeItem.settings_guide || "").trim();
     if (hintEl) {
+      hintEl.classList.toggle("hidden", !guideText);
       hintEl.textContent = guideText ? `• ${guideText}` : "";
       hintEl.title = guideText;
     }
@@ -1515,6 +1522,7 @@ function renderSlotGrids() {
     $("activeSlotSummary").textContent = isEn ? "No available slot" : "Chưa có slot khả dụng";
     if (badgeEl) badgeEl.classList.add("hidden");
     if (hintEl) {
+      hintEl.classList.add("hidden");
       hintEl.textContent = "";
       hintEl.title = "";
     }
